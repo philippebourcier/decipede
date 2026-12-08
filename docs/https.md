@@ -66,11 +66,15 @@ point `firmware_url` to a fixed firmware.
 - `config_source` in `/status.json` shows where the config came from:
   `https`, `http`, `http (HTTPS failed)` or `local` (stored in flash).
 
-**Trade-off:**
-- Someone who can block port 443 and intercept port 80 on the path can
-  feed the station a config.
-- Only `config.json` falls back. The firmware manifest and the firmware
-  downloads never do.
+**Why it is safe:** `config.json` is signed (see
+[security.md](security.md)), and the station checks the signature whatever
+the transport. Someone who blocks port 443 and answers on port 80 can only
+serve an unsigned or tampered file, which is refused, or replay an old
+signed one, which is refused too if it is older than the stored config. The
+fallback is recorded as a security event (`http_fallback`).
+
+Only `config.json` falls back. The firmware manifest and the firmware
+downloads never do.
 
 ## Resource cost
 

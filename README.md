@@ -39,6 +39,7 @@ telemetry.
 - [Configuration](#configuration)
 - [Operation](#operation)
 - [Firmware updates](#firmware-updates)
+- [Security](#security)
 - [Documentation](#documentation)
 - [Repository layout](#repository-layout)
 - [Contributing](#contributing)
@@ -68,6 +69,10 @@ telemetry.
   - Updates are spread over time across the fleet (random delay).
 - **Telemetry** every 5 minutes: AGC, temperature, humidity, tilt, timing and
   firmware versions.
+- **Signed configuration and updates:** stations only accept a `config.json`
+  and a firmware manifest signed with the network's offline key, so neither
+  a hijacked network path nor a compromised web server can reconfigure
+  them or push firmware.
 - **HTTPS everywhere,** with certificate verification and a trust store built
   to outlive the roots it ships with.
 
@@ -94,7 +99,7 @@ telemetry.
 | Unicore UM980 module or breakout | Triple-band RTK GNSS receiver |
 | Triple-band GNSS antenna (L1/L2/L5) | |
 | LSM6DSV16X, SHT40 breakouts | Optional: tilt/vibration, temperature/humidity |
-| 2 × common-anode RGB LED, push button | Status and reboot |
+| 2 × common-anode RGB LED, push button | Status, reboot and factory reset |
 | WIZnet WIZPoE-P1 | Optional: Power over Ethernet |
 
 The full parts list, wiring diagram, GPIO map and power budget are in
@@ -108,12 +113,18 @@ The full parts list, wiring diagram, GPIO map and power budget are in
 git clone https://github.com/philippebourcier/decipede.git
 cd decipede
 cp provision/device.env.example provision/device.env
-$EDITOR provision/device.env        # set CONFIG_URL to your config.json
+tools/sign_json.py keygen ../keys/update.pem   # once per network: the signing key
+$EDITOR provision/device.env        # set CONFIG_URL and UPDATE_PUBKEY
 ./build.sh                          # -> build/rtkbase.uf2, build/partitions.uf2
 ```
 
 **Requirements:** git, CMake ≥ 3.19, make, a host C/C++ compiler, Python 3,
-curl, tar and xz. Root access isn't needed.
+curl, tar, xz and openssl 3.5 or later. Root access isn't needed.
+
+**The signing key** signs your `config.json` and firmware manifests (see
+[Security](#security)). Keep the private key (`update.pem`) off the
+repository and off your web server, with an offline backup: without it you
+can no longer change the stations' configuration or update them.
 
 **What the first run does** (`tools/setup.sh`): it initialises the submodules
 (only the parts of the Pico SDK the build needs),
@@ -133,6 +144,8 @@ SHA-256), and builds picotool. Later runs only rebuild what changed.
   and macOS.
 - Builds are reproducible: the same commit and `device.env` give a
   byte-identical `rtkbase.uf2`.
+- Each build also writes a Software Bill of Materials,
+  `build/decipede-<version>.cdx.json` (CycloneDX).
 
 ### 2. Flash
 
@@ -170,12 +183,18 @@ see the dashboard.
   request and telemetry report.
 - The Ethernet MAC is a stable, locally administered address derived from
   the same ID. Logging both per board makes stations easy to track down.
+- The hardware ID isn't secret. Config requests and telemetry also carry a
+  **device key** (`X-Device-Key` header): 32 random bytes the station makes
+  on first boot and keeps until a factory reset. A config server can use it
+  to give a station's settings only to that station.
 
 ## Configuration
 
 Configuration has two layers:
-- **Build time:** the config URL and the branding, baked into the firmware.
-- **Run time:** everything else, in a `config.json` served by your server.
+- **Build time:** the config URL, the signing public key and the branding,
+  baked into the firmware.
+- **Run time:** everything else, in a signed `config.json` served by your
+  server.
 
 ### Provisioning (build time)
 
@@ -185,25 +204,48 @@ Configuration has two layers:
 | `provision/centipede.env` | yes | Example of a network's branding, to copy into `device.env`. |
 | `provision/device.env` | no | One deployment's values, overriding `defaults.env`. Start from `device.env.example`. |
 | `provision/ca.pem` | no | Optional extra root certificates (PEM), e.g. a private CA. |
+| `provision/*.pub.pem` | no | Signing public keys referenced by `UPDATE_PUBKEY` and `CONFIG_PUBKEY`. |
 
 | Key | Purpose |
 |---|---|
-| `CONFIG_URL` | The `config.json` URL, and the only URL in the firmware. The station appends `?b=<hardware id>`. `config.json` can't change it, so a bad config can't cut a station off. |
+| `CONFIG_URL` | The `config.json` URL, and the only URL in the firmware. The station appends `?b=<hardware id>&fw=<firmware version>`. `config.json` can't change it, so a bad config can't cut a station off. |
+| `UPDATE_PUBKEY` | Public key(s) that `config.json` and the firmware manifest must be signed with: a `.pub.pem` path, or two separated by a comma while rotating keys. Required when `CONFIG_URL` is set. `insecure-none` accepts unsigned files (development only). |
+| `CONFIG_PUBKEY` | Optional: public key(s) that may sign `config.json` but not the firmware manifest, for a config server that signs online (see [docs/security.md](docs/security.md#config-server-keys)). Same format, at most two. |
 | `BRAND_NAME`, `BRAND_TAGLINE` | Dashboard title and subtitle. |
 | `BRAND_LOGO` | Dashboard logo and favicon: a small SVG, path relative to the repository. |
 
 **Checks at build time:**
 - The build stops on unknown keys, and on values containing quotes,
   backslashes or `< >`.
+- It stops if `CONFIG_URL` is set without `UPDATE_PUBKEY`, or if a key file
+  doesn't hold an ECDSA P-384 and an SLH-DSA-SHA2-192s public key.
 - The logo is embedded in the dashboard, which must stay under 20 KB
   gzipped: keep it to a few KB.
 
 ### config.json (run time)
 
-The station fetches `CONFIG_URL?b=<hardware id>` at boot and at every update
-check, so a server can return per-station settings. Over HTTPS, it falls back
-to HTTP after 3 failed attempts, so a station with an outdated trust store
-can still be reached (see [docs/https.md](docs/https.md)).
+The station fetches `CONFIG_URL?b=<hardware id>&fw=<firmware version>` at
+boot and at every update check, so a server can return per-station settings.
+Over HTTPS, it falls back to HTTP after 3 failed attempts, so a station with
+an outdated trust store can still be reached (see
+[docs/https.md](docs/https.md)).
+
+**Signing:** the station only applies a `config.json` signed with the key in
+`UPDATE_PUBKEY`. Write the file, then sign it:
+
+```sh
+tools/sign_json.py sign -k ../keys/update.pem config.json                   # every station
+tools/sign_json.py sign -k ../keys/update.pem --hw 0123456789abcdef st1.json  # one station only
+```
+
+Signing adds these keys. Serve the result byte for byte; to change it, edit
+the unsigned source and sign again:
+
+| Key | Meaning |
+|---|---|
+| `sig`, `sig_pq` | The file's two signatures: ECDSA P-384 and post-quantum SLH-DSA, both required. Unsigned, tampered or foreign-key files are refused, and the station keeps its stored config. |
+| `issued` | Signing time (Unix seconds). A station refuses a config older than the last one it accepted, so an old file can't be replayed. |
+| `hw` | Optional (`--hw`): the only station that accepts this file. |
 
 ```json
 {
@@ -227,7 +269,7 @@ can still be reached (see [docs/https.md](docs/https.md)).
 | `maint_window` | — | UTC window for scheduled UM980 flashing, `"HH:MM-HH:MM"`; it may wrap midnight. Unset: only the button flashes the UM980. |
 | `ota_interval_h` | `6` | Hours between config refreshes and update checks. |
 | `download_jitter_s` | `3600` | A scheduled update starts after a random 0…N s delay (max 86400). |
-| `base_mode` | `"time"` | `"time"`: self-survey. `"fixed"`: known position from `base_lat`, `base_lon` (degrees) and `base_alt` (m). |
+| `base_mode` | `"time"` | `"time"`: self-survey. `"fixed"`: known position from `base_lat`, `base_lon` (degrees) and `base_alt` (metres above the ellipsoid, as GNSS surveys and PPP give it; see [docs/gnss.md](docs/gnss.md#known-position)). |
 | `base_duration`, `base_pdop` | `60`, `1` | Self-survey duration (s) and PDOP limit. |
 | `signal_group` | `2` | UM980 `CONFIG SIGNALGROUP` value. |
 | `sbas_enabled` | `true` | SBAS tracking. |
@@ -236,12 +278,26 @@ can still be reached (see [docs/https.md](docs/https.md)).
 | `tcp_mss` | `0` | TCP MSS; 0 is automatic. Pin it for a known link, e.g. `1360` behind a VPN. |
 | `gnss_watchdog` | `true` | Allow the GNSS watchdog to reset the receiver. |
 | `ntp_server` | `false` | Serve stratum-1 NTP on UDP 123. |
+| `station_name` | — | The station's name on the network, shown on the status pages. |
+| `claim_code`, `claim_url` | — | While no one has claimed the station: a code and the page to claim it on, shown on the status pages (the link only if it is `http(s)://`). The station then checks its config every 5 minutes, so the caster settings arrive soon after a claim. `null` removes them. |
 
 **Notes:**
-- Any URL may be `http://` or `https://`.
+- Any URL may be `http://` or `https://`: the signatures, not the transport,
+  vouch for the config and the firmware.
 - Keys missing from a later `config.json` keep their stored values.
-- **Limits:** the file must be under 4 KB. URLs can be up to 191 bytes, and
-  NTRIP strings up to 63.
+- **Changes apply without a reboot:** a new caster or credentials reconnect
+  the stream between two RTCM frames, and a new base position or mode is
+  sent to the receiver while it keeps streaming. Only `dhcp`, `ip`,
+  `subnet`, `gateway` and `dns` wait for the next boot. If the caster
+  refuses new credentials 3 times while the old ones worked, the station
+  goes back to the old ones and retries at the next config refresh.
+- **Unchanged config:** the station sends the ETag of its config in
+  `If-None-Match`; a server answering 304 saves the download and the
+  signature check.
+- A refused config shows as `refused: <reason>` in the dashboard's Config
+  line, and as a security event.
+- **Limits:** the file must be under 24 KB, signatures included. URLs can be
+  up to 191 bytes, and NTRIP strings up to 63.
 
 ## Operation
 
@@ -252,7 +308,7 @@ can still be reached (see [docs/https.md](docs/https.md)).
 | `GET /` | Status dashboard (gzipped, cached by ETag). |
 | `GET /basic` | Plain status page with no JavaScript. |
 | `GET /status.json` | All status values as JSON. |
-| `POST /ota/check` | Same as the dashboard's **Check for new firmware** button. |
+| `POST /ota/check` | Same as the dashboard's **Check for new firmware** button. At most once a minute (429 otherwise); refused (403) when sent by a page from another site. |
 
 The dashboard is described in [docs/dashboard.md](docs/dashboard.md).
 
@@ -266,6 +322,24 @@ minutes. The object has these fields:
   averages.
 - `rms_max_delta`, `pitch_delta`, `roll_delta`: IMU vibration and tilt.
 - `pps`, `rtk_stat`, `gnss_resets`: GNSS timing and watchdog state.
+- `arp`: the reference point the station broadcasts (`lat`, `lon`, `h`
+  above the ellipsoid), self-surveyed or known. Absent until the first
+  1005/1006.
+- `move`: present when the station may have moved: `{"boot_m": 226.4}` (at
+  boot, a position fix this far from the known position) or
+  `{"tilt_deg": 0.62}` (the antenna's tilt changed). Sent at once, without
+  waiting for the 5-minute period, and kept until the config gives a new
+  position ([docs/gnss.md](docs/gnss.md#moved-stations)).
+- `sec`: security event counters since boot, only the non-zero ones (e.g.
+  `{"signature": 1}`; see [docs/security.md](docs/security.md)). Absent when
+  there were none.
+
+**New config announced in the reply:** the server may answer with an
+`X-Config-ETag` header holding the ETag of the station's current
+`config.json`. If it differs from the config in use, the station downloads
+the config at once (at most once a minute) instead of at the next scheduled
+check, so a change reaches it within 5 minutes. The header only triggers a
+download; the config itself must still be signed.
 
 ### LEDs
 
@@ -284,7 +358,12 @@ minutes. The object has these fields:
 
 ### Button
 
-Hold the button for more than 3 seconds to reboot the station.
+- **Reboot:** hold the button for more than 3 seconds.
+- **Factory reset:** keep holding it through the reboot. After 5 more
+  seconds both LEDs turn red: the stored configuration (caster credentials,
+  network settings) is erased, and the station restarts from its built-in
+  defaults when you release the button. It then downloads its config like a
+  new unit. The firmware is kept.
 
 ## Firmware updates
 
@@ -297,7 +376,9 @@ section is optional:
              "size": 669184, "sha256": "…"},
   "um980":  {"model": "UM980", "version": "R4.10Build20739",
              "url": "https://example.org/fw/UM980_R4.10Build20739.pkg",
-             "size": 3038408, "sha256": "…"}
+             "size": 3038408, "sha256": "…"},
+  "sig": "…",
+  "sig_pq": "…"
 }
 ```
 
@@ -318,8 +399,14 @@ and when someone presses **Check for new firmware** on the dashboard.
 2. Upload `build/rtkbase.uf2` under a versioned name.
 3. Update the manifest. `size` is the file size in bytes; `sha256` is the
    lowercase hex digest of the file.
+4. Sign it: `tools/sign_json.py sign -k ../keys/update.pem manifest.json`,
+   and upload it as is. Stations older than 1.9.0 need an unsigned copy
+   while they remain (see
+   [docs/firmware-updates.md](docs/firmware-updates.md#publishing-a-release)).
 
 **Checks on the station:**
+- The manifest must carry a valid signature, so its versions, URLs, sizes and
+  hashes are the publisher's.
 - Every download is checked against the manifest's size and SHA-256.
 - RP2350 images are also hash-checked by the bootrom.
 - An image that fails its trial boot or health check is rolled back.
@@ -328,11 +415,38 @@ The whole process is described in
 [docs/firmware-updates.md](docs/firmware-updates.md), including UM980
 flashing, failure handling and the security model.
 
+## Security
+
+- **Signed configuration and firmware.** `config.json` and the firmware
+  manifest are signed offline with a hybrid key pair, ECDSA P-384 plus the
+  post-quantum SLH-DSA (FIPS 205), whose public half is built into the
+  stations. Both signatures are required. Firmware images are bound to the signed manifest
+  by their SHA-256. Unsigned documents are refused, even over a working
+  HTTPS connection.
+- **Small attack surface.** The station listens on TCP 80 (status pages,
+  read-only apart from the rate-limited, same-origin update button) and,
+  optionally, UDP 123 (NTP). It has no remote shell and no login. USB is
+  for flashing and console output only.
+- **Security events** (refused documents, certificate errors, rollbacks,
+  refused web requests) are shown on the dashboard and in `/status.json`,
+  and counted in telemetry.
+- **Factory reset** with the button erases the stored configuration and
+  credentials.
+- **Software Bill of Materials** in CycloneDX format with every build.
+- **Security updates** for at least 10 years after the last unit is sold.
+
+Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+The threat model, keys and their rotation, data stored on the station and
+known limits are in [docs/security.md](docs/security.md).
+
 ## Documentation
 
 | Document | Covers |
 |---|---|
 | [HARDWARE.md](HARDWARE.md) | Parts, wiring, GPIO map, power, PoE, using a stock EVB |
+| [docs/security.md](docs/security.md) | Threat model, signing keys and rotation, stored data, interfaces, factory reset, security events, support period, known limits |
+| [SECURITY.md](SECURITY.md) | Reporting a vulnerability |
+| [CHANGELOG.md](CHANGELOG.md) | Release notes |
 | [docs/firmware-updates.md](docs/firmware-updates.md) | Manifest, RP2350 A/B updates and rollback, UM980 flashing, scheduling, security |
 | [docs/dashboard.md](docs/dashboard.md) | Status dashboard, `/status.json` fields |
 | [docs/gnss.md](docs/gnss.md) | UM980 setup, RTCM output, PPS and UTC clock, GNSS watchdog |
@@ -349,11 +463,13 @@ web/              status dashboard (index.html, logo.svg), embedded gzipped at b
 boards/           board definition (W5500-EVB-Pico2, 16 MB flash)
 partitions.json   flash partition table
 provision/        build-time settings: defaults.env, device.env.example, example network profile
-tools/            build helpers: setup.sh, build_web.py, gen_ca_bundle.py
-third_party/      jsmn JSON parser, TLS root certificates
+tools/            sign_json.py (signing key, config and manifest signing), build helpers
+third_party/      jsmn JSON parser, slhdsa-c (SLH-DSA), TLS root certificates
 lib/              submodules: pico-sdk 2.3.1, WIZnet ioLibrary_Driver, picotool 2.3.1
 docs/             detailed documentation
 VERSION           firmware version (MAJOR.MINOR.PATCH)
+SECURITY.md       vulnerability reporting
+CHANGELOG.md      release notes
 ```
 
 The libraries are used unmodified, at the commits pinned by the submodules.
@@ -380,5 +496,7 @@ It builds on:
 - [picotool](https://github.com/raspberrypi/picotool);
 - WIZnet's [ioLibrary_Driver](https://github.com/Wiznet/ioLibrary_Driver);
 - [jsmn](https://github.com/zserge/jsmn);
+- [slhdsa-c](https://github.com/pq-code-package/slhdsa-c), for SLH-DSA
+  verification;
 - SparkFun's open-source UM980 update example, for the receiver's bootloader
   protocol.

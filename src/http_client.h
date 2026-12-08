@@ -22,17 +22,22 @@ typedef struct {
     int status;              // HTTP status code, 0 if none received
     long content_length;     // -1 if absent
     size_t body_bytes;       // body bytes delivered to the callback
+    char etag[80];           // ETag header, "" if absent
+    char config_etag[80];    // X-Config-ETag header (telemetry reply, see config_hint)
 } http_result_t;
 
-// Perform a request. Body (may be NULL) is sent with content_type. The
+// Perform a request. headers (may be NULL) are extra request header lines,
+// each ending with \r\n. Body (may be NULL) is sent with content_type. The
 // response body is streamed to on_body. Returns false on network/protocol
 // failure (an HTTP error status still returns true; check res->status).
-bool http_request(const char *method, const char *url, const char *content_type,
+bool http_request(const char *method, const char *url, const char *headers, const char *content_type,
                   const char *body, size_t body_len, http_body_cb_t on_body, void *ctx,
                   http_result_t *res, uint32_t timeout_ms);
 
 // GET into a buffer. Returns body length, or -1 on failure/overflow.
-int http_get_to_buffer(const char *url, char *buf, size_t buf_size, int *status, uint32_t timeout_ms);
+int http_get_to_buffer(const char *url, const char *headers, char *buf, size_t buf_size, http_result_t *res,
+                       uint32_t timeout_ms);
 
-// Fire-and-forget POST of a JSON body. Returns true if the server answered.
-bool http_post_json(const char *url, const char *json, uint32_t timeout_ms);
+// POST of a JSON body, response body discarded. Returns true if the server
+// answered; res (may be NULL) gets the status and headers.
+bool http_post_json(const char *url, const char *headers, const char *json, http_result_t *res, uint32_t timeout_ms);

@@ -51,5 +51,7 @@ typedef enum {
 // Returns payload length, or -1 if no valid blob.
 int blob_load(blob_area_t area, void *buf, size_t buf_size);
 bool blob_save(blob_area_t area, const void *data, size_t len);
+// Erase both copies of an area (factory reset). Returns false on a flash error.
+bool blob_erase(blob_area_t area);
 
 uint32_t crc32_update(uint32_t crc, const void *data, size_t len);

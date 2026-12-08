@@ -27,6 +27,8 @@ button{font:inherit;color:var(--text);background:#14303a;border:1px solid var(--
 button:hover{background:#1a4250}button:disabled{opacity:.5;cursor:default}
 .icon-btn{padding:6px 10px;line-height:1}
 #banner{display:none;margin-top:12px;padding:10px 14px;border-radius:10px;background:#3a1416;border:1px solid #7f1d1d;color:#fecaca}
+#claim{display:none;margin-top:12px;padding:10px 14px;border-radius:10px;background:#0f2a3a;border:1px solid #1e5f86;color:#cfe8f7}
+#claim b{font-size:1.15em;letter-spacing:.08em}#claim a{color:#7cc4f0}
 .kpis{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-top:12px}
 .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:12px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px;min-width:0}
@@ -80,6 +82,7 @@ footer a{color:var(--mute)}
   <button class="icon-btn" id="refresh" title="Refresh now">&#x21bb;</button>
 </header>
 <div id="banner"></div>
+<div id="claim"></div>
 
 <section class="leds">
   <div class="card">
@@ -147,6 +150,7 @@ footer a{color:var(--mute)}
       <dt>Deviation (last min)</dt><dd id="ppsDev">-</dd>
       <dt>PPS edges</dt><dd id="ppsCnt">-</dd>
       <dt>RTK_STAT</dt><dd id="rtk">-</dd>
+      <dt>Broadcast position</dt><dd id="arp">-</dd>
       <dt>NTP server</dt><dd id="ntp">-</dd>
     </dl>
   </div>
@@ -158,8 +162,10 @@ footer a{color:var(--mute)}
       <dt>GNSS watchdog</dt><dd id="wdog">-</dd>
       <dt>Network</dt><dd id="net">-</dd>
       <dt>Config</dt><dd id="cfg">-</dd>
+      <dt>Last live change</dt><dd id="chg">-</dd>
       <dt>Partition</dt><dd id="part">-</dd>
       <dt>OTA</dt><dd id="ota">-</dd>
+      <dt>Security</dt><dd id="sec">-</dd>
     </dl>
     <div style="margin-top:12px;display:none" id="otaBox"><button id="otaBtn">Check for new firmware</button></div>
   </div>
@@ -452,7 +458,23 @@ function render() {
   set("ntripTxt", s.ntrip ? "NTRIP connected" : "NTRIP disconnected");
   set("ntripSub", s.mountpoint ? "/" + s.mountpoint : "-");
   set("fw", s.fw);
-  set("hw", "Hardware ID " + s.hw);
+  set("hw", (s.station_name ? s.station_name + " · " : "") + "Hardware ID " + s.hw);
+  const cl = $("claim");
+  cl.style.display = s.claim_code ? "block" : "none";
+  if (s.claim_code && cl.dataset.code !== s.claim_code + s.claim_url) {
+    cl.dataset.code = s.claim_code + s.claim_url;
+    cl.replaceChildren("This station isn't claimed yet. Claim code: ");
+    const b = document.createElement("b");
+    b.textContent = s.claim_code;
+    cl.append(b);
+    if (/^https?:\/\//.test(s.claim_url || "")) {
+      const a = document.createElement("a");
+      a.href = s.claim_url;
+      a.textContent = "Claim it";
+      a.rel = "noopener";
+      cl.append(" · ", a);
+    }
+  }
 
   set("satN", s.sats ? s.sats.total : "-");
   $("satSys").innerHTML = s.sats ? SYS.filter(([n]) => s.sats[n]).map(([n, c]) => `<span style="color:${c}">${n}</span> ${s.sats[n]}`).join(" &nbsp;") : "no data";
@@ -507,9 +529,17 @@ function render() {
   set("gnssFw", s.gnss_fw || "-");
   set("wdog", `${s.gnss_watchdog}${s.gnss_resets ? ` · ${s.gnss_resets} resets` : ""}`, /OK/i.test(s.gnss_watchdog) ? "ok" : "");
   set("net", `${s.net_mode} · ${s.ip} · MSS ${s.tcp_mss}`);
-  set("cfg", s.config_source, /fail/i.test(s.config_source) ? "wa" : "");
+  set("cfg", s.config_source, /fail|refused/i.test(s.config_source) ? "wa" : "");
+  set("chg", s.config_change ? `${s.config_change} (${s.config_change_at})` : "none since boot");
+  set("arp", (s.move ? `Moved? ${s.move} · ` : "") +
+      (s.arp ? `${s.arp.lat.toFixed(8)}, ${s.arp.lon.toFixed(8)}, ${s.arp.h.toFixed(3)} m: ${s.arp.check}` : "not broadcast yet"),
+      s.move || (s.arp && /off/.test(s.arp.check)) ? "wa" : "");
   set("part", s.partition === 0 ? "A" : s.partition === 1 ? "B" : "-");
   set("ota", s.ota || "-");
+  const sec = s.security || {}, ev = (sec.events || [])[0];
+  const nev = Object.values(sec.counts || {}).reduce((a, b) => a + b, 0);
+  set("sec", `signing ${sec.signing || "-"}${sec.keys ? ` (${sec.keys}${sec.config_keys ? `, config ${sec.config_keys}` : ""})` : ""} · ${nev ? `${nev} event${nev > 1 ? "s" : ""}, last: ${ev[2]} ${ev[3]}` : "no events"}`,
+      sec.signing === "off" || nev ? "wa" : "ok");
   $("otaBox").style.display = s.ota_enabled ? "block" : "none";
   chart();
 }
@@ -577,7 +607,12 @@ $("otaBtn").onclick = async () => {
   const b = $("otaBtn");
   b.disabled = true; b.textContent = "Checking…";
   for (let i = 0; i < 5; i++) {
-    try { await fetch("/ota/check?js=1", {method: "POST"}); break; } catch (e) { await new Promise(r => setTimeout(r, 300 + Math.random() * 500)); }
+    try {
+      const r = await fetch("/ota/check?js=1", {method: "POST"});
+      if (r.status === 429) b.textContent = `Try again in ${r.headers.get("Retry-After") || 60} s`;
+      else if (!r.ok) b.textContent = `Refused (HTTP ${r.status})`;
+      break;
+    } catch (e) { await new Promise(r => setTimeout(r, 300 + Math.random() * 500)); }
   }
   setTimeout(() => { b.disabled = false; b.textContent = "Check for new firmware"; poll(); }, 4000);
 };

@@ -19,6 +19,7 @@
 #include "ntrip.h"
 #include "pico/sha256.h"
 #include "pico/time.h"
+#include "sec_log.h"
 #include "um980.h"
 #include "utc.h"
 #include "util.h"
@@ -229,7 +230,7 @@ static bool stage_package(const char *version, const char *url, long size, const
     set_state("downloading %s", version);
 
     http_result_t res;
-    bool ok = http_request("GET", url, NULL, NULL, 0, stage_body, NULL, &res, DOWNLOAD_TIMEOUT_MS);
+    bool ok = http_request("GET", url, NULL, NULL, NULL, 0, stage_body, NULL, &res, DOWNLOAD_TIMEOUT_MS);
     sha256_result_t digest;
     if (sc.sha_started) pico_sha256_finish(&sc.sha, &digest);
     if (ok && res.status != 200) {
@@ -240,7 +241,10 @@ static bool stage_package(const char *version, const char *url, long size, const
     if (ok) ok = stage_flush();
     if (ok && !sc.header_ok) ok = stage_fail("not a UM980 package");
     if (ok && size > 0 && sc.total != (size_t)size) ok = stage_fail("size mismatch");
-    if (ok && !sha_eq(digest.bytes, sha)) ok = stage_fail("SHA-256 mismatch");
+    if (ok && !sha_eq(digest.bytes, sha)) {
+        ok = stage_fail("SHA-256 mismatch");
+        sec_event(SEC_IMAGE, "UM980 %.24s: SHA-256 mismatch", version);
+    }
     if (!ok) {
         printf("✗ GNSS FW: %s\n", sc.error);
         set_state("download failed: %s", sc.error);
@@ -532,6 +536,9 @@ static void check_manifest(bool manual) {
         return;
     case FWM_ABSENT:  // no UM980 release published
         set_state("up to date (%s)", app_status.um980_firmware);
+        return;
+    case FWM_UNSIGNED:
+        set_state("invalid signature", NULL);
         return;
     case FWM_DISABLED:
         return;

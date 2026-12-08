@@ -44,12 +44,36 @@ void rtcm_parser_init(rtcm_parser_t *p) {
     memset(p, 0, sizeof(*p));
 }
 
+static uint64_t get_bits(const uint8_t *b, unsigned pos, unsigned n) {
+    uint64_t v = 0;
+    for (unsigned i = pos; i < pos + n; i++) v = v << 1 | ((b[i / 8] >> (7 - i % 8)) & 1u);
+    return v;
+}
+
+static int64_t get_sbits(const uint8_t *b, unsigned pos, unsigned n) {
+    uint64_t v = get_bits(b, pos, n);
+    return (v & (1ull << (n - 1))) ? (int64_t)(v | ~((1ull << n) - 1)) : (int64_t)v;
+}
+
+bool rtcm_arp_decode(const uint8_t *msg, size_t len, int64_t ecef[3]) {
+    // DF003 station id 12, DF021 ITRF year 6, 4 flags, DF025 X 38, 2 bits,
+    // DF026 Y 38, DF364 2 bits, DF027 Z 38: 152 bits after the type.
+    if (len < 19) return false;
+    unsigned type = (unsigned)get_bits(msg, 0, 12);
+    if (type != 1005 && type != 1006) return false;
+    ecef[0] = get_sbits(msg, 34, 38);
+    ecef[1] = get_sbits(msg, 74, 38);
+    ecef[2] = get_sbits(msg, 114, 38);
+    return true;
+}
+
 static void finish_frame(rtcm_parser_t *p) {
     size_t n = p->need;
     uint32_t rx = (uint32_t)p->frame[n - 3] << 16 | (uint32_t)p->frame[n - 2] << 8 | p->frame[n - 1];
     if (rtcm_crc24q(p->frame, n - 3) == rx) {
         p->frames++;
         if (n >= 8) p->last_type = (uint16_t)(p->frame[3] << 4 | p->frame[4] >> 4);
+        if (rtcm_arp_decode(p->frame + 3, n - 6, p->arp_ecef)) p->arp_count++;
     } else {
         p->crc_errors++;
     }

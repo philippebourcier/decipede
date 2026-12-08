@@ -42,6 +42,34 @@ bool um980_pkg_header_ok(const uint8_t *hdr, size_t len, const char *product);
 // (returns -1 if absent).
 long um980_build_number(const char *version);
 
+// --- UM980 base mode ----------------------------------------------------------------
+
+// Does the receiver's MODE setting (the text after ';' in its #MODE reply,
+// e.g. "MODE BASE 1 TIME 60 0 0 1") match the wanted one? want_fixed: a
+// known position (alt is the height the receiver was given, above its
+// geoid; NAN: not compared), equal to the precision of the MODE BASE
+// command (1e-9 degree, 0.1 mm) or of the reply if coarser; otherwise a
+// self-survey of `duration` seconds.
+bool um980_mode_matches(const char *mode, bool want_fixed, double lat, double lon, double alt, int duration);
+
+// Position from a "#BESTNAVA,...;SOL_COMPUTED,<type>,lat,lon,hgt,undulation,..."
+// reply: type (e.g. "SINGLE", "FIXEDPOS"), degrees, height above the geoid
+// and geoid undulation (ellipsoidal height = hgt + undulation). False
+// without a computed solution.
+typedef struct {
+    char type[16];
+    double lat, lon, hgt, undulation;
+} bestnav_t;
+bool bestnav_parse(const char *buf, bestnav_t *out);
+bool bestnav_undulation(const char *buf, double *undulation);
+
+// Horizontal distance in metres between two nearby points (degrees).
+double horizontal_distance_m(double lat1, double lon1, double lat2, double lon2);
+
+// GRS80 (= WGS84 within 0.1 mm of height) geodetic coordinates of an ECEF
+// point: degrees, degrees, metres above the ellipsoid.
+void ecef_to_geodetic(double x, double y, double z, double *lat, double *lon, double *h);
+
 // --- GNSS watchdog ---------------------------------------------------------------
 
 #define WDOG_COM1_FAILS_FOR_RESET 3       // consecutive minute checks

@@ -11,8 +11,12 @@ configuration doesn't matter.
 It checks and, when needed, sets:
 - **Base mode,** from `config.json`:
   - `time` runs a self-survey: `MODE BASE 1 TIME <base_duration> <base_pdop>`.
-  - `fixed` uses the known position `base_lat`, `base_lon`, `base_alt`.
-    Coordinates out of range fall back to self-survey.
+  - `fixed` uses the known position `base_lat`, `base_lon`, `base_alt`
+    (see [Known position](#known-position)). Coordinates out of range fall
+    back to self-survey.
+  - The receiver's current mode is compared with the config, position
+    included, so a new position is applied even when the receiver already
+    is a base.
 - **Signal group** (`signal_group`, default 2) and **SBAS**
   (`sbas_enabled`). Changing the signal group needs a receiver reboot, which
   is skipped when the value is already right.
@@ -28,6 +32,57 @@ It checks and, when needed, sets:
 **RTCM checks:**
 - The firmware checks the CRC of every RTCM frame it relays.
 - Frame and CRC error counts are in `/status.json`.
+- It decodes the reference point of each 1005/1006 it relays: `arp` in
+  `/status.json`, "Broadcast position" on the dashboard. In self-survey
+  mode this is the surveyed position.
+
+## Known position
+
+`base_alt` is the height above the ellipsoid: what RTCM 1005 carries, and
+what GNSS surveys and PPP services give. The UM980's `MODE BASE` command
+takes the height above its own geoid model instead (45 m less around
+Paris), so the firmware converts:
+1. It reads the receiver's geoid undulation at the base from `BESTNAVA` and
+   sends `MODE BASE <lat> <lon> <base_alt - undulation>`. Without a position
+   solution yet (just after a cold start), it keeps the receiver's mode and
+   tries again every minute.
+2. It checks the reference point the station actually broadcasts: about a
+   minute after a change, the decoded 1005 must be within 2 mm of
+   `base_lat`, `base_lon`, `base_alt`. If only the height is off, it takes
+   the receiver's real undulation from the difference and sends the
+   position again (at most 3 times per change). The result shows as
+   `arp.check` in `/status.json`.
+
+## Moved stations
+
+A station with a known position checks that it is still where the config
+says:
+- **At boot** (moving a station means unplugging it): the receiver runs as
+  a rover until it has a position fix (at most 90 s, usually seconds). More
+  than 20 m from the known position, the station self-surveys instead,
+  shows "Moved?" on the status pages and sends telemetry at once with
+  `move.boot_m`. The next `config.json` with a new position ends this. In
+  base mode the receiver only reports the known position, so the check
+  can't run while streaming.
+- **While running**, from the IMU: the pitch and roll averaged over 5
+  minutes after the position was set are the reference. Three minutes in a
+  row more than 0.5° away (1.7 cm at the top of a 2 m mast; less would be
+  within the accelerometer's drift with temperature) shows "Moved?" and
+  sends telemetry at once with `move.tilt_deg`. The known position is
+  kept: a slightly moved antenna is still far better than a self-survey.
+- Smaller moves are left to the position service watching the stream.
+
+## Changing settings while streaming
+
+A new `config.json` is applied without a reboot (see the README's notes on
+`config.json`):
+- **Base mode or position, RTCM interval, SBAS:** commands on COM1, then
+  `SAVECONFIG`; COM2 keeps streaming. A switch to self-survey restarts the
+  survey, so 1005/1006 pause for `base_duration` seconds.
+- **Signal group:** the receiver restarts. NTRIP is paused for that time
+  (about 10 s) and resumes.
+- While the receiver is down or being flashed, the change waits and is
+  retried every minute.
 
 **AGC:**
 - The receiver's AGC is queried once a minute on L1, L2 and L5.

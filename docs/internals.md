@@ -82,6 +82,7 @@ The board has 16 MB of flash:
 |---|---|
 | `main.c` | Boot sequence and main loop |
 | `config.c`, `flash_store.c` | Remote config, persistent storage |
+| `sigcheck.c`, `sec_log.c` | Hybrid signature check (ECDSA P-384 + SLH-DSA) of config and manifest, security event record |
 | `http_client.c`, `tls.c` | HTTP(S) client |
 | `http_server.c`, `web/` | Dashboard, `/basic`, `/status.json` |
 | `net.c`, `dns_proto.c`, `wiz.h` | W5500, DHCP, DNS, static IP fallback |

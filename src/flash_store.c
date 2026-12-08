@@ -107,3 +107,7 @@ bool blob_save(blob_area_t area, const void *data, size_t len) {
     uint32_t off = slot_offset(area, target);
     return flash_erase_sector(off) && flash_program(off, sector_buf, prog_len);
 }
+
+bool blob_erase(blob_area_t area) {
+    return flash_erase_sector(slot_offset(area, 0)) && flash_erase_sector(slot_offset(area, 1));
+}

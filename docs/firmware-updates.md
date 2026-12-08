@@ -15,7 +15,10 @@ Both are published in one manifest, whose URL is `firmware_url` in
              "size": 669184, "sha256": "…"},
   "um980":  {"model": "UM980", "version": "R4.10Build20739",
              "url": "https://example.org/fw/UM980_R4.10Build20739.pkg",
-             "size": 3038408, "sha256": "…"}
+             "size": 3038408, "sha256": "…"},
+  "issued": 1794658317,
+  "sig": "MGUCMQ…",
+  "sig_pq": "Qk3x…"
 }
 ```
 
@@ -27,13 +30,20 @@ Both are published in one manifest, whose URL is `firmware_url` in
 | `sha256` | Lowercase hex SHA-256 of the file. |
 | `model` | UM980 only: must be `"UM980"`. |
 | `force`, `id` | UM980 only, for testing: see [Forced packages](#forced-packages). |
+| `sig`, `sig_pq` | Top level: the two signatures of the whole file (ECDSA P-384 and SLH-DSA), added by `tools/sign_json.py` (see [Security model](#security-model)). |
+| `issued` | Top level: signing time, added by `tools/sign_json.py`. Informative in a manifest. |
 
+- **Signed:** a station refuses a manifest without a valid signature
+  (state `invalid signature`), and installs nothing from it.
 - **Sections are optional:** publish only the chips that have a release.
-- **Size limit:** the manifest itself must stay under 2 KB.
+- **Size limit:** a signed manifest must stay under 24 KB (the signatures
+  take about 21.7 KB). The legacy manifest for stations older than 1.9.0
+  must stay under 2 KB.
 - **The request** carries
   `?b=<hardware id>&fw=<RP2350 version>&um980=<UM980 version>`. A server can
   use these to stage a rollout, e.g. answer only some stations with the new
-  release.
+  release. It must then choose between files signed in advance: the signing
+  key never goes on the server.
 - **Caching:** the manifest is downloaded once per check and cached for 60 s,
   so the UM980 and RP2350 checks share one download. The button always
   fetches it fresh.
@@ -50,6 +60,46 @@ Both are published in one manifest, whose URL is `firmware_url` in
 **UM980:**
 1. Upload the genuine Unicore `.pkg` file (4 MB or less).
 2. Update the `um980` section.
+
+**Then sign the manifest** on the machine that holds the key, and upload
+it unchanged (no reformatting: the signature covers the exact bytes):
+
+```sh
+tools/sign_json.py sign -k ../keys/update.pem manifest.json
+tools/sign_json.py verify -p provision/update_key.pub.pem manifest.json
+```
+
+**Stations older than 1.9.0 can't read signed files.** They download
+the manifest into 2 KB and `config.json` into 4 KB, and a signed file is
+about 22 KB. Until the whole fleet runs 1.9.0 or later, the server must keep
+two versions of each file and pick one per request:
+
+| Request | Serve |
+|---|---|
+| Manifest with `fw=` 1.9.0 or later | the signed manifest |
+| Manifest with `fw=` older than 1.9.0, or none | the unsigned legacy manifest (under 2 KB) |
+| `config.json` with `fw=` (1.9.0 and later send it) | the signed config |
+| `config.json` without `fw=` | the unsigned legacy config (under 4 KB) |
+
+The legacy files are what older stations already accept, so this keeps their
+risk where it was; it doesn't add any. The legacy manifest offers 1.9.0, so
+older stations update. The telemetry `fw` field shows when no station needs
+the legacy files any more; then remove them. Example with nginx:
+
+```nginx
+# http {} level: "-legacy" for requests from stations older than 1.9.0
+map $arg_fw $legacy { "" "-legacy"; ~^0\. "-legacy"; ~^1\.[0-8]\. "-legacy"; default ""; }
+# server {} level
+location = /decipede/config.json      { try_files /decipede/config$legacy.json =404; }
+location = /decipede/fw/manifest.json { try_files /decipede/fw/manifest$legacy.json =404; }
+```
+
+with the signed `config.json` / `manifest.json` next to the unsigned
+`config-legacy.json` / `manifest-legacy.json`. A legacy file is the same
+JSON, without `sig`, `sig_pq`, `issued` and `hw`.
+
+Set this up, with signed files, **before** rolling out 1.9.0, so updated
+stations keep receiving configs and manifests.
 
 Stations only ever move to a **newer** version. To withdraw a release,
 publish a newer one.
@@ -157,14 +207,22 @@ same version, or a downgrade.
 
 ## Security model
 
-- **Integrity:** the SHA-256 in the manifest protects against corrupted
-  downloads.
-- **Authenticity:** the SHA-256 doesn't protect against someone who controls
-  the server.
-  - Use `https://` URLs, so manifests and images can't be swapped in
-    transit. See [https.md](https.md).
-  - The manifest and firmware downloads never fall back to HTTP. Only
-    `config.json` does.
-- **Signed images:** for authenticated updates, sign the images
-  (`pico_sign_binary`) and enable secure boot in the RP2350's OTP. That is
-  **irreversible,** and needs a key-management plan first.
+- **Authenticity:** the manifest is signed with the network's offline key
+  pair, ECDSA P-384 plus the post-quantum SLH-DSA, and the station checks
+  both signatures against the public keys built into the firmware
+  (`UPDATE_PUBKEY`). Neither someone on the network path nor
+  someone who controls the web server can make a station install anything:
+  they can't produce a valid manifest.
+- **Images:** each image is bound to the signed manifest by its SHA-256, so
+  a swapped image is refused (and recorded as a security event). RP2350
+  images are also hash-checked by the bootrom.
+- **Versions:** the version numbers are signed too, so the
+  "newer versions only" rule can't be bypassed. UM980 `force` (downgrade)
+  is likewise only honoured from a signed manifest.
+- **Transport:** `https://` is still recommended (privacy, and fewer
+  pointless downloads), but no longer needed for authenticity.
+- **What isn't covered:** flashing over USB (BOOTSEL) is not restricted,
+  so whoever has physical access to the board can install any firmware.
+  That keeps the boards open (repairs, community builds). Locking it would
+  need RP2350 secure boot, which is irreversible per board (OTP). See
+  [security.md](security.md).

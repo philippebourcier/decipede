@@ -6,11 +6,13 @@
 #include "gnss_logic.h"
 #include "idle.h"
 #include "mbedtls/ctr_drbg.h"
+#include "mbedtls/ecp.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/error.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/x509_crt.h"
 #include "net.h"
+#include "sec_log.h"
 #include "socket.h"
 #include "utc.h"
 #include "wiz.h"
@@ -106,6 +108,19 @@ static bool tls_init(void) {
     mbedtls_ssl_conf_ca_chain(&conf, &cacert, NULL);
     mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
     mbedtls_ssl_conf_verify(&conf, verify_dates, NULL);
+    // Key exchange: P-384 first. 256-bit curves are under suspicion (2026),
+    // but stay as a fallback for servers that offer nothing stronger.
+    static const uint16_t groups[] = {
+        MBEDTLS_SSL_IANA_TLS_GROUP_SECP384R1, MBEDTLS_SSL_IANA_TLS_GROUP_SECP521R1,
+        MBEDTLS_SSL_IANA_TLS_GROUP_X25519,    MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1,
+        MBEDTLS_SSL_IANA_TLS_GROUP_NONE,
+    };
+    mbedtls_ssl_conf_groups(&conf, groups);
+    // Hand control back between slices of elliptic-curve work (certificate
+    // chain, server signature, ECDHE on NIST curves), so the status page and
+    // the rest of core 0's work keep running during a handshake. X25519 has
+    // no slicing in mbedTLS: one ~0.5 s step.
+    mbedtls_ecp_set_max_ops(RTK_ECP_SLICE_OPS);
     ready = true;
     printf("TLS: %d trust anchor(s) loaded\n", anchors);
     return true;
@@ -129,12 +144,17 @@ bool tls_open(const char *host, absolute_time_t deadline) {
     session_open = true;
 
     while ((rc = mbedtls_ssl_handshake(&ssl)) != 0) {
+        if (rc == MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS) {
+            idle_poll();  // between two slices of ECC work
+            continue;
+        }
         if (rc != MBEDTLS_ERR_SSL_WANT_READ && rc != MBEDTLS_ERR_SSL_WANT_WRITE) {
             uint32_t vr = mbedtls_ssl_get_verify_result(&ssl);
             if (vr && vr != (uint32_t)-1) {
                 char info[160];
                 mbedtls_x509_crt_verify_info(info, sizeof(info), "", vr);
                 printf("ERROR: TLS certificate rejected for %s: %s", host, info);
+                sec_event(SEC_TLS, "certificate rejected: %.32s", host);
             }
             log_err("handshake", rc);
             tls_close();

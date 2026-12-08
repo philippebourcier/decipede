@@ -4,3 +4,4 @@
 # Deployment-specific provisioning (see provision/device.env.example)
 /provision/device.env
 /provision/ca.pem
+/provision/*.pub.pem

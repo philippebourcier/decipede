@@ -7,9 +7,12 @@
 
 #include "build_config.h"
 #include "flash_store.h"
+#include "pico/rand.h"
 #include "http_client.h"
 #include "idle.h"
 #include "json_util.h"
+#include "sec_log.h"
+#include "sigcheck.h"
 #include "util.h"
 
 app_config_t config;
@@ -23,44 +26,50 @@ typedef struct {
     size_t size;      // for strings
     bool secret;      // not printed
     bool remote_ok;   // may be set by the remote config
+    unsigned group;   // CFG_CHG_* to apply when it changes, 0: read where used
 } field_t;
 
-#define FB(k, rem)        {#k, F_BOOL, offsetof(app_config_t, k), 0, false, rem}
-#define FI(k, rem)        {#k, F_INT, offsetof(app_config_t, k), 0, false, rem}
-#define FD(k, rem)        {#k, F_DOUBLE, offsetof(app_config_t, k), 0, false, rem}
-#define FS(k, sec, rem)   {#k, F_STR, offsetof(app_config_t, k), sizeof(((app_config_t *)0)->k), sec, rem}
+#define FB(k, rem, g)      {#k, F_BOOL, offsetof(app_config_t, k), 0, false, rem, g}
+#define FI(k, rem, g)      {#k, F_INT, offsetof(app_config_t, k), 0, false, rem, g}
+#define FD(k, rem, g)      {#k, F_DOUBLE, offsetof(app_config_t, k), 0, false, rem, g}
+#define FS(k, sec, rem, g) {#k, F_STR, offsetof(app_config_t, k), sizeof(((app_config_t *)0)->k), sec, rem, g}
 
 static const field_t fields[] = {
-    FB(dhcp, true),
-    FS(ip, false, true),
-    FS(subnet, false, true),
-    FS(gateway, false, true),
-    FS(dns, false, true),
-    FS(base_mode, false, true),
-    FI(base_duration, true),
-    FD(base_pdop, true),
-    FD(base_lat, true),
-    FD(base_lon, true),
-    FD(base_alt, true),
-    FI(signal_group, true),
-    FB(sbas_enabled, true),
-    FI(rtcm_interval, true),
-    FS(ntrip_server, false, true),
-    FI(ntrip_port, true),
-    FS(ntrip_mountpoint, false, true),
-    FS(ntrip_user, false, true),
-    FS(ntrip_password, true, true),
+    FB(dhcp, true, CFG_CHG_NET),
+    FS(ip, false, true, CFG_CHG_NET),
+    FS(subnet, false, true, CFG_CHG_NET),
+    FS(gateway, false, true, CFG_CHG_NET),
+    FS(dns, false, true, CFG_CHG_NET),
+    FS(base_mode, false, true, CFG_CHG_BASE),
+    FI(base_duration, true, CFG_CHG_BASE),
+    FD(base_pdop, true, CFG_CHG_BASE),
+    FD(base_lat, true, CFG_CHG_BASE),
+    FD(base_lon, true, CFG_CHG_BASE),
+    FD(base_alt, true, CFG_CHG_BASE),
+    FI(signal_group, true, CFG_CHG_SIGNAL),
+    FB(sbas_enabled, true, CFG_CHG_SBAS),
+    FI(rtcm_interval, true, CFG_CHG_RTCM),
+    FS(ntrip_server, false, true, CFG_CHG_NTRIP),
+    FI(ntrip_port, true, CFG_CHG_NTRIP),
+    FS(ntrip_mountpoint, false, true, CFG_CHG_NTRIP),
+    FS(ntrip_user, false, true, CFG_CHG_NTRIP),
+    FS(ntrip_password, true, true, CFG_CHG_NTRIP),
     // The config URL is provisioning-only: a bad remote value would cut the
     // device off from its config server for good.
-    FS(config_url, false, false),
-    FS(telemetry_url, false, true),
-    FS(firmware_url, false, true),
-    FI(ota_interval_h, true),
-    FI(tcp_mss, true),
-    FB(gnss_watchdog, true),
-    FS(maint_window, false, true),
-    FB(ntp_server, true),
-    FI(download_jitter_s, true),
+    FS(config_url, false, false, 0),
+    FS(telemetry_url, false, true, 0),
+    FS(firmware_url, false, true, 0),
+    FI(ota_interval_h, true, 0),
+    FI(tcp_mss, true, CFG_CHG_MSS),
+    FS(station_name, false, true, 0),
+    FS(claim_code, false, true, 0),
+    FS(claim_url, false, true, 0),
+    FB(gnss_watchdog, true, 0),
+    FS(maint_window, false, true, 0),
+    FB(ntp_server, true, 0),
+    FI(download_jitter_s, true, 0),
+    FD(config_issued, false, 0),  // from the signed "issued"
+    FS(device_key, true, false, 0),
 };
 #define NFIELDS (sizeof(fields) / sizeof(fields[0]))
 
@@ -224,15 +233,55 @@ bool config_save_local(void) {
     return true;
 }
 
+static const char *config_src = "local";
+static unsigned changes;      // CFG_CHG_* not yet taken by config_take_changes
+static char etag[80];         // ETag of the config in use, "" until one is applied
+static bool hint_pending;     // a telemetry reply announced another config
+static unsigned fetches;      // successful downloads (applied or unchanged)
+
+static void set_refused(const char *why) {
+    static char buf[40];
+    snprintf(buf, sizeof(buf), "refused: %s", why);
+    config_src = buf;
+}
+
 bool config_apply_remote(const char *json, int len) {
     static json_doc_t doc;
     if (!json_parse(&doc, json, (size_t)len)) {
         printf("ERROR: remote config is not a JSON object\n");
         return false;
     }
+    sig_result_t sr = sig_check_json(json, (size_t)len, &doc, SIG_FOR_CONFIG);
+    if (sr == SIG_MISSING || sr == SIG_BAD) {
+        sec_event(SEC_SIGNATURE, "config.json: %s", sig_result_name(sr));
+        set_refused(sig_result_name(sr));
+        return false;
+    }
+    // Signed metadata: the station it is for, and when it was signed.
+    int t = json_find(&doc, "hw");
+    if (t >= 0) {
+        char hw[40];
+        json_tok_str(&doc, t, hw, sizeof(hw));
+        if (strcasecmp(hw, hardware_id()) != 0) {
+            sec_event(SEC_CONFIG, "config.json is for station %.16s", hw);
+            set_refused("other station");
+            return false;
+        }
+    }
+    double issued = 0;
+    if ((t = json_find(&doc, "issued")) >= 0 && !json_tok_double(&doc, t, &issued)) issued = 0;
+    if (issued < config.config_issued) {
+        sec_event(SEC_CONFIG, "config.json older than the stored one");
+        set_refused("older than stored");
+        return false;
+    }
     int members = 0, i = 0, k, v;
-    bool changed = false;
+    bool changed = issued != config.config_issued;
+    config.config_issued = issued;
     while (json_next_member(&doc, &i, &k, &v)) {
+        if (json_tok_eq(&doc, k, "sig") || json_tok_eq(&doc, k, "sig_pq") || json_tok_eq(&doc, k, "hw") ||
+            json_tok_eq(&doc, k, "issued"))
+            continue;
         members++;
         char key[32];
         json_tok_str(&doc, k, key, sizeof(key));
@@ -254,6 +303,7 @@ bool config_apply_remote(const char *json, int len) {
             printf("  %s: unchanged\n", key);
         } else {
             changed = true;
+            changes |= f->group;
             char now[CFG_URL];
             field_to_text(f, now, sizeof(now));
             if (f->secret) printf("  %s: changed\n", key);
@@ -274,11 +324,49 @@ bool config_apply_remote(const char *json, int len) {
 #define CONFIG_TLS_ATTEMPTS 3
 #define CONFIG_RETRY_DELAY_MS 2000
 
-static const char *config_src = "local";
+// ETags compare without the weak prefix and the quotes: a proxy may weaken
+// the one it passes on.
+static const char *etag_core(const char *e, size_t *n) {
+    if (e[0] == 'W' && e[1] == '/') e += 2;
+    size_t len = strlen(e);
+    if (len >= 2 && e[0] == '"' && e[len - 1] == '"') {
+        e++;
+        len -= 2;
+    }
+    *n = len;
+    return e;
+}
+
+bool config_etag_matches(const char *other) {
+    size_t a, b;
+    const char *x = etag_core(etag, &a), *y = etag_core(other, &b);
+    return a && a == b && memcmp(x, y, a) == 0;
+}
+
+bool config_ensure_device_key(void) {
+    if (strlen(config.device_key) == 64) return false;
+    uint8_t key[32];
+    for (int i = 0; i < 32; i += 8) {
+        uint64_t r = get_rand_64();  // RP2350 TRNG, mixed with the ring oscillator
+        memcpy(key + i, &r, 8);
+    }
+    hex_encode(key, sizeof(key), config.device_key);
+    memset(key, 0, sizeof(key));
+    printf("✓ Device key created\n");
+    return true;
+}
+
+const char *config_device_key_header(void) {
+    static char h[96];
+    if (!config.device_key[0]) return "";
+    snprintf(h, sizeof(h), "X-Device-Key: %s\r\n", config.device_key);
+    return h;
+}
 
 bool config_download(void) {
-    static char body[BLOB_MAX];
-    char url[CFG_URL + 32];
+    static char body[SIGNED_DOC_MAX];
+    char url[CFG_URL + 48];
+    char headers[sizeof(etag) + 128];
 
     printf("\n=== Downloading Configuration ===\n");
     printf("Hardware ID: %s\n", hardware_id());
@@ -286,7 +374,18 @@ bool config_download(void) {
         printf("ERROR: no config_url configured\n");
         return false;
     }
-    snprintf(url, sizeof(url), "%s?b=%s", config.config_url, hardware_id());
+    // fw: lets the server keep serving unsigned, small configs to stations
+    // older than 1.9.0 (their buffer can't hold the signatures).
+    snprintf(url, sizeof(url), "%s?b=%s&fw=%s", config.config_url, hardware_id(), FW_VERSION_STRING);
+    // Unchanged config: the server answers 304, no download and no signature
+    // check. Only once a config was applied since boot, so a boot always
+    // checks the full file.
+    snprintf(headers, sizeof(headers), "%s", config_device_key_header());
+    if (etag[0]) {
+        size_t n = strlen(headers);
+        snprintf(headers + n, sizeof(headers) - n, "If-None-Match: %s\r\n", etag);
+    }
+    hint_pending = false;
 
     // https:// is tried CONFIG_TLS_ATTEMPTS times. If none of them got an HTTP
     // response (TLS broken: certificate chain the firmware can't verify,
@@ -295,37 +394,66 @@ bool config_download(void) {
     // device whose TLS trust store has gone stale. HTTPS is tried first again
     // on every download.
     bool tls = str_starts_with(url, "https://");
-    int status = 0;
+    http_result_t res = {0};
     int len = -1;
     for (int i = 0; i < (tls ? CONFIG_TLS_ATTEMPTS : 1); i++) {
         if (i) {
             printf("Retrying config download (%d/%d)\n", i + 1, CONFIG_TLS_ATTEMPTS);
             idle_sleep_ms(CONFIG_RETRY_DELAY_MS);
         }
-        len = http_get_to_buffer(url, body, sizeof(body) - 1, &status, 10000);
-        if (len >= 0 || status) break;  // an HTTP response: TLS itself works
+        len = http_get_to_buffer(url, headers, body, sizeof(body) - 1, &res, 10000);
+        if (len >= 0 || res.status) break;  // an HTTP response: TLS itself works
     }
     const char *source = tls ? "https" : "http";
-    if (len < 0 && !status && tls) {
+    if (len < 0 && !res.status && tls) {
         char plain[sizeof(url)];
         snprintf(plain, sizeof(plain), "http://%s", url + 8);
         printf("WARNING: config over HTTPS failed %d times, falling back to %s\n", CONFIG_TLS_ATTEMPTS, plain);
-        len = http_get_to_buffer(plain, body, sizeof(body) - 1, &status, 10000);
+        sec_event(SEC_HTTP_FALLBACK, "config over HTTPS failed, trying HTTP");
+        len = http_get_to_buffer(plain, headers, body, sizeof(body) - 1, &res, 10000);
         source = "http (HTTPS failed)";
     }
     if (len < 0) {
         printf("ERROR downloading config\n");
         return false;
     }
-    if (status != 200) {
-        printf("ERROR: HTTP %d\n", status);
+    if (res.status == 304 && etag[0]) {
+        printf("✓ HTTP 304: configuration unchanged\n");
+        fetches++;
+        return true;
+    }
+    if (res.status != 200) {
+        printf("ERROR: HTTP %d\n", res.status);
         return false;
     }
     printf("✓ HTTP 200 OK\n");
     body[len] = '\0';
-    if (!config_apply_remote(body, len)) return false;
+    if (!config_apply_remote(body, len)) {
+        etag[0] = '\0';
+        return false;
+    }
     config_src = source;
+    str_copy(etag, sizeof(etag), res.etag);
+    fetches++;
     return true;
+}
+
+void config_hint(const char *server_etag) {
+    if (server_etag[0] && !config_etag_matches(server_etag)) hint_pending = true;
+}
+
+bool config_hint_pending(void) {
+    return hint_pending;
+}
+
+unsigned config_fetch_count(void) {
+    return fetches;
+}
+
+unsigned config_take_changes(void) {
+    unsigned c = changes;
+    changes = 0;
+    return c;
 }
 
 const char *config_source(void) {

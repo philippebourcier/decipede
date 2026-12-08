@@ -76,7 +76,7 @@ message(STATUS "Config partition at ${CONFIG_PART_START_KB}K")
 # See provision/device.env.example for the keys.
 # The config.json URL is the only URL built in: everything else (telemetry,
 # OTA, UM980 firmware, NTRIP caster) comes from config.json.
-set(PROV_KEYS CONFIG_URL BRAND_NAME BRAND_TAGLINE BRAND_LOGO)
+set(PROV_KEYS CONFIG_URL UPDATE_PUBKEY CONFIG_PUBKEY BRAND_NAME BRAND_TAGLINE BRAND_LOGO)
 set(PROV_REMOTE_KEYS TELEMETRY_URL OTA_URL GNSS_FW_URL FIRMWARE_URL NTRIP_SERVER NTRIP_PORT)
 foreach(_k IN LISTS PROV_KEYS)
     set(PROV_${_k} "")
@@ -134,6 +134,55 @@ if (NOT EXISTS "${PROV_BRAND_LOGO}")
     message(FATAL_ERROR "BRAND_LOGO: ${PROV_BRAND_LOGO} not found")
 endif()
 message(STATUS "Brand: ${PROV_BRAND_NAME} / ${PROV_BRAND_TAGLINE}, logo ${PROV_BRAND_LOGO}")
+# Update signing (src/sigcheck.c): config.json and the firmware manifest must
+# carry signatures from one of these key pairs (ECDSA P-384 + SLH-DSA, both in
+# one .pub.pem file). UPDATE_PUBKEY is one key file, or two separated by a
+# comma while rotating keys;
+# "insecure-none" accepts unsigned documents (development only).
+# CONFIG_PUBKEY (optional, same format): keys that sign config.json only, for
+# a config server that signs online. They can't sign firmware.
+set(UPDATE_KEY_ARGS "")
+set(UPDATE_KEY_FILES "")
+function(prov_key_files var out)
+    set(_files "")
+    string(REPLACE "," ";" _keys "${PROV_${var}}")
+    foreach(_k IN LISTS _keys)
+        string(STRIP "${_k}" _k)
+        if (NOT IS_ABSOLUTE "${_k}")
+            set(_k "${CMAKE_CURRENT_LIST_DIR}/${_k}")
+        endif()
+        if (NOT EXISTS "${_k}")
+            message(FATAL_ERROR "${var}: ${_k} not found")
+        endif()
+        list(APPEND _files "${_k}")
+    endforeach()
+    set(${out} ${_files} PARENT_SCOPE)
+endfunction()
+if (PROV_UPDATE_PUBKEY STREQUAL "insecure-none")
+    set(UPDATE_KEY_ARGS --off)
+    message(WARNING "UPDATE_PUBKEY=insecure-none: this firmware accepts unsigned configs and firmware")
+    if (PROV_CONFIG_PUBKEY)
+        message(FATAL_ERROR "CONFIG_PUBKEY is set but UPDATE_PUBKEY=insecure-none: nothing would be checked")
+    endif()
+else()
+    prov_key_files(UPDATE_PUBKEY UPDATE_KEY_FILES)
+    prov_key_files(CONFIG_PUBKEY _config_files)
+    foreach(_k IN LISTS _config_files)
+        list(APPEND UPDATE_KEY_ARGS --config "${_k}")
+    endforeach()
+    if (PROV_CONFIG_URL AND NOT UPDATE_KEY_FILES)
+        message(FATAL_ERROR "CONFIG_URL is set but UPDATE_PUBKEY is not: the firmware would refuse every config. "
+                            "Create a key with tools/sign_json.py keygen and set UPDATE_PUBKEY (see docs/security.md).")
+    endif()
+endif()
+add_custom_command(
+    OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/generated/update_keys.c
+    COMMAND python3 -I ${CMAKE_CURRENT_LIST_DIR}/tools/gen_update_keys.py ${UPDATE_KEY_ARGS}
+            ${CMAKE_CURRENT_BINARY_DIR}/generated/update_keys.c ${UPDATE_KEY_FILES}
+    DEPENDS ${CMAKE_CURRENT_LIST_DIR}/tools/gen_update_keys.py ${UPDATE_KEY_FILES} ${_config_files} ${PROV_DEPENDS}
+    VERBATIM
+    COMMENT "Generating update signing keys"
+)
 # TLS trust store: Let's Encrypt roots (X1/X2 and their Gen Y successors
 # YR/YE) + optional provision/ca.pem (private CA). The build fails if any of
 # them expires within CA_MIN_YEARS; it is re-checked on every VERSION bump.
@@ -196,6 +245,16 @@ target_compile_definitions(iolibrary PUBLIC _WIZCHIP_=5500)
 target_compile_options(iolibrary PRIVATE -w)
 target_link_libraries(iolibrary PRIVATE pico_stdlib)
 
+# SLH-DSA (FIPS 205) verification, post-quantum half of the update signatures
+# (third_party/slhdsa-c/SOURCE). Only the SHA2 parameter sets are compiled.
+add_library(slhdsa STATIC
+    third_party/slhdsa-c/slh_dsa.c
+    third_party/slhdsa-c/slh_sha2.c
+    third_party/slhdsa-c/sha2_256.c
+    third_party/slhdsa-c/sha2_512.c
+)
+target_include_directories(slhdsa PUBLIC third_party/slhdsa-c)
+
 # ---------------------------------------------------------------------------
 # Application
 # ---------------------------------------------------------------------------
@@ -223,11 +282,14 @@ add_executable(rtkbase
     src/ntrip.c
     src/ota.c
     src/rtcm.c
+    src/sec_log.c
     src/sht4x.c
+    src/sigcheck.c
     src/stack_mon.c
     src/tls.c
     ${CMAKE_CURRENT_BINARY_DIR}/generated/ca_bundle.c
     ${CMAKE_CURRENT_BINARY_DIR}/generated/web_index.c
+    ${CMAKE_CURRENT_BINARY_DIR}/generated/update_keys.c
     src/um980.c
     src/um980_fw.c
     src/utc.c
@@ -253,6 +315,7 @@ target_compile_options(rtkbase PRIVATE -Wall -Wextra -Wno-unused-parameter)
 # CPU load measurement: count the time spent in sleep_ms/sleep_us (src/cpu_load.c).
 target_link_options(rtkbase PRIVATE -Wl,--wrap=sleep_ms -Wl,--wrap=sleep_us)
 target_link_libraries(rtkbase
+    slhdsa
     pico_stdlib
     pico_multicore
     pico_flash
@@ -280,6 +343,17 @@ pico_set_binary_version(rtkbase MAJOR ${FW_VERSION_MAJOR} MINOR ${FW_IMAGE_MINOR
 pico_hash_binary(rtkbase)
 pico_set_uf2_family(rtkbase rp2350-arm-s)
 pico_add_extra_outputs(rtkbase)
+
+# Software Bill of Materials (CycloneDX) next to the image: the components
+# compiled in, with versions and commits, for vulnerability tracking
+# (docs/security.md). Regenerated on every build; deterministic.
+add_custom_target(sbom ALL
+    COMMAND python3 -I ${CMAKE_CURRENT_LIST_DIR}/tools/gen_sbom.py --root ${CMAKE_CURRENT_LIST_DIR}
+            --firmware ${CMAKE_CURRENT_BINARY_DIR}/rtkbase.uf2
+            ${CMAKE_CURRENT_BINARY_DIR}/decipede-${FW_VERSION}.cdx.json ${CA_FILES}
+    VERBATIM
+)
+add_dependencies(sbom rtkbase)
 
 # ---------------------------------------------------------------------------
 # Partition table UF2 (flashed once, before the first application image)

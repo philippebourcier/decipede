@@ -1,0 +1,6 @@
+url: https://github.com/pq-code-package/slhdsa-c
+commit: 47451432bb04faf8217ffe8a961a75b542bf88e8
+date: 2026-11-04
+version: 0+4745143
+license: ISC OR MIT OR Apache-2.0
+files: the SLH-DSA-SHA2 verification subset, unmodified

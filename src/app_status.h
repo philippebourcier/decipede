@@ -45,6 +45,20 @@ typedef struct {
     // OTA / boot
     int boot_partition;
     char ota_state[48];
+    // Last remote settings change applied without a reboot, and when (UTC,
+    // or "uptime N s" before GNSS time).
+    char config_change[80];
+    char config_change_at[32];
+    // Reference point the station broadcasts (last 1005/1006 sent), and how
+    // it compares with a configured known position.
+    bool arp_valid;
+    double arp_lat, arp_lon, arp_h;  // degrees, metres above the ellipsoid
+    char arp_check[48];
+    // The station may have moved: "" or what was seen (boot position check,
+    // antenna tilt change). Sent with telemetry at once.
+    char move[64];
+    float move_boot_m;    // > 0: boot check distance
+    float move_tilt_deg;  // > 0: tilt change
 } app_status_t;
 
 extern app_status_t app_status;

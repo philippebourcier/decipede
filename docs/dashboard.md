@@ -42,8 +42,11 @@ request.
   - **System:**
     - UM980 version and update state, GNSS watchdog;
     - network, config source, partition, OTA state;
+    - security: signing on/off with the key id, and the number of security
+      events with the latest one;
     - the **Check for new firmware** button, shown when `firmware_url` is
-      set.
+      set. The station accepts one check a minute; the button says when to
+      try again.
   - **CPU:** per-core ring gauges with peaks, clock, MCU temperature, and
     free stack.
 - **History:** a chart with a hover readout, over 10 min, 30 min or 1 h. It
@@ -66,15 +69,15 @@ request.
   - Without storage (e.g. private browsing), the page keeps its history in
     memory.
 - **Refused connections:** these are retried a few times with a random
-  delay. The board has two HTTP sockets: enough for one browser plus a
-  stray connection.
+  delay. The board has three HTTP sockets: enough for a couple of browsers
+  plus a stray connection.
 
 ## Size and serving
 
 - **Size:** the dashboard is one self-contained page of ~38 KB, ~14 KB
   gzipped, logo included.
-- **Why a single file:** the W5500 has no listen backlog. With both HTTP
-  sockets busy, a third parallel request, such as a separate CSS or JS
+- **Why a single file:** the W5500 has no listen backlog. With all HTTP
+  sockets busy, one more parallel request, such as a separate CSS or JS
   file, would be refused.
 - **Caching:** the page is served with `Content-Encoding: gzip` and an
   `ETag` (firmware version + content hash). A reload costs a `304` and zero
@@ -91,10 +94,10 @@ unknown (no sensor, no reading yet) is `null`.
 
 | Group | Fields |
 |---|---|
-| Identity | `hw`, `fw`, `partition`, `uptime`, `um980_model`, `um980_fw` |
+| Identity | `hw`, `fw`, `partition`, `uptime`, `um980_model`, `um980_fw`, `station_name`, `claim_code` and `claim_url` (empty once claimed) |
 | LEDs | `led1`, `led2`, `led1_meaning`, `led2_meaning`, `led2_blink` |
 | NTRIP and RTCM | `ntrip`, `ntrip_server`, `mountpoint`, `ntrip_bytes`, `rtcm_frames`, `rtcm_crc_errors`, `rtcm_overruns`, `tcp_mss` |
-| Base | `base_mode`, `base_lat`, `base_lon`, `base_alt` |
+| Base | `base_mode`, `base_lat`, `base_lon`, `base_alt`; `move` (`""`, or why the station may have moved); `arp`: the reference point broadcast in the last 1005/1006 (`lat`, `lon`, `h` above the ellipsoid, `check`: `self-surveyed`, `matches config (… mm)` or `off by …`) |
 | Satellites | `sats` (`{"total": n, "GPS": n, …}`), `sky` (`[[system, prn, az, el, cn0], …]`) |
 | AGC | `agc_l1`, `agc_l2`, `agc_l5`, `agc_state` (`good` / `bad` / `unknown` per band) |
 | Timing | `utc`, `pps`, `pps_count`, `pps_period_us`, `pps_dev_us`, `rtk_stat` |
@@ -102,6 +105,7 @@ unknown (no sensor, no reading yet) is `null`.
 | Environment | `temperature`, `humidity`, `mcu_temp` |
 | GNSS health | `gnss_watchdog`, `gnss_resets` |
 | Updates | `ota`, `ota_enabled`, `gnss_fw` |
-| Network | `net_mode`, `ip`, `gateway`, `config_source`, `sockets` |
+| Network | `net_mode`, `ip`, `gateway`, `config_source` (`https`, `http`, `http (HTTPS failed)`, `local`, or `refused: <reason>`), `config_change` and `config_change_at` (the last settings change applied without a reboot, and when), `sockets` |
+| Security | `security`: `signing` (`on`/`off`), `keys` (ids of the built-in update keys), `config_keys` (ids of the config-only keys, empty without `CONFIG_PUBKEY`), `counts` (events per type since boot), `events` (the last 16, newest first: `[utc, uptime, type, detail, repeats]`). See [security.md](security.md#security-events). |
 | NTP | `ntp_server`, `ntp_requests`, `ntp_dropped` |
 | MCU | `cpu`, `cpu_peak`, `mcu_mhz`, `stack_free` |

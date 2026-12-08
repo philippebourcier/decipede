@@ -30,6 +30,13 @@
 #define MBEDTLS_ECDSA_C
 #define MBEDTLS_ECP_C
 #define MBEDTLS_ECP_NIST_OPTIM
+// ECDSA checks and ECDHE on NIST curves in slices: a TLS handshake would
+// otherwise hold core 0 for up to 1.8 s, and the status page would go
+// unanswered meanwhile. tls.c and sigcheck.c run core 0's other work between
+// slices of RTK_ECP_SLICE_OPS operations (mbedtls_ecp_set_max_ops), about
+// 20-40 ms of P-384 work on the RP2350 at 150 MHz.
+#define MBEDTLS_ECP_RESTARTABLE
+#define RTK_ECP_SLICE_OPS 120
 #define MBEDTLS_ECP_DP_SECP256R1_ENABLED
 #define MBEDTLS_ECP_DP_SECP384R1_ENABLED
 #define MBEDTLS_ECP_DP_SECP521R1_ENABLED

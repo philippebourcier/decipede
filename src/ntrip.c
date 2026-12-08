@@ -5,12 +5,15 @@
 
 #include "app_status.h"
 #include "net.h"
+#include "hardware/sync.h"
+#include "pico/critical_section.h"
 #include "pico/flash.h"
 #include "pico/multicore.h"
 #include "pico/time.h"
 #include "rtcm.h"
 #include "socket.h"
 #include "wiz.h"
+#include "http_server.h"
 #include "um980.h"
 #include "util.h"
 #include "idle.h"
@@ -24,8 +27,12 @@
 // The W5500's own retransmission timeout is ~31.8 s.
 #define ACK_STALL_MS        10000
 #define SUMMARY_PERIOD_MS   300000
+// New settings: switch at the next RTCM frame boundary, or after this long.
+#define SWITCH_WAIT_MS      2000
+// Refusals of new settings before going back to the ones that last worked.
+#define REVERT_AFTER        3
 
-static ntrip_params_t params;
+static ntrip_params_t params;  // core 1's copy; an empty server: not streaming
 static volatile bool started;
 static volatile bool stop_requested;
 static volatile bool pause_requested;
@@ -33,20 +40,79 @@ static volatile bool paused_ack;
 static volatile uint32_t failures;
 static rtcm_parser_t parser;
 
-typedef enum { CONNECT_OK, CONNECT_RETRY_409, CONNECT_FAIL } connect_result_t;
+// Settings handed from core 0 to core 1 (ntrip_update).
+static critical_section_t handoff;
+static ntrip_params_t requested;     // core 0: the settings last asked for
+static ntrip_params_t next_params;   // under handoff
+static volatile uint32_t next_seq, taken_seq;
+// Core 1: the settings of the last session the caster accepted.
+static ntrip_params_t last_good;
+static bool have_last_good;
+static uint32_t refusals;
+static volatile bool on_fallback;    // running last_good instead of requested
+// Last broadcast reference point, for core 0 (seqlock: odd while writing).
+static volatile uint32_t arp_seq;
+static volatile int64_t arp_pub[3];
+static uint32_t arp_published;
+static volatile bool reverted_flag;  // for ntrip_take_reverted()
 
-static bool halted(void) {
-    return stop_requested || pause_requested;
+typedef enum { CONNECT_OK, CONNECT_RETRY_409, CONNECT_REFUSED, CONNECT_FAIL } connect_result_t;
+
+static bool settings_pending(void) {
+    return next_seq != taken_seq;
 }
 
+static bool halted(void) {
+    return stop_requested || pause_requested || settings_pending();
+}
+
+static bool same_params(const ntrip_params_t *a, const ntrip_params_t *b) {
+    return a->port == b->port && !strcmp(a->server, b->server) && !strcmp(a->mountpoint, b->mountpoint) &&
+           !strcmp(a->user, b->user) && !strcmp(a->password, b->password);
+}
+
+// Core 1: adopt the settings core 0 handed over, if any.
+static void take_params(void) {
+    if (!settings_pending()) return;
+    critical_section_enter_blocking(&handoff);
+    params = next_params;
+    taken_seq = next_seq;
+    critical_section_exit(&handoff);
+    refusals = 0;
+    on_fallback = false;
+    if (params.server[0]) printf("NTRIP: new settings, mountpoint %s on %s\n", params.mountpoint, params.server);
+    else printf("NTRIP: no settings, streaming stopped\n");
+}
+
+// Core 1's regular chores wherever it waits or loops: the watchdog
+// heartbeat, and keeping the status page listening while core 0 is busy
+// (http_server_rearm, at most every 10 ms).
+static void tick(void) {
+    static uint64_t last_us;
+    wdt_core1_heartbeat();
+    uint64_t now = time_us_64();
+    if (now - last_us >= 10000) {
+        last_us = now;
+        http_server_rearm();
+    }
+}
+
+// Sleep in 10 ms slices doing tick(); stop early if halted.
 static void beat_sleep_ms(uint32_t ms) {
-    // Sleep in slices so the core 1 heartbeat stays fresh.
     while (ms) {
-        uint32_t step = ms > 1000 ? 1000 : ms;
-        wdt_core1_heartbeat();
+        uint32_t step = ms > 10 ? 10 : ms;
+        tick();
         sleep_ms(step);
         ms -= step;
         if (halted()) return;
+    }
+}
+
+// Same, whatever the state (paused, stopped, no settings).
+static void idle_ms(uint32_t ms) {
+    for (; ms >= 10; ms -= 10) {
+        tick();
+        sleep_ms(10);
     }
 }
 
@@ -92,7 +158,7 @@ static connect_result_t connect_caster(void) {
             close_socket();
             return CONNECT_FAIL;
         }
-        wdt_core1_heartbeat();
+        tick();
         sleep_ms(5);
     }
     printf("✓ TCP connection established\n");
@@ -146,7 +212,7 @@ static connect_result_t connect_caster(void) {
         } else if (getSn_SR(SOCK_NTRIP) != SOCK_ESTABLISHED) {
             break;
         } else {
-            wdt_core1_heartbeat();
+            tick();
             sleep_ms(5);
         }
     }
@@ -164,7 +230,9 @@ static connect_result_t connect_caster(void) {
         return CONNECT_RETRY_409;
     }
     printf("✗ Connection failed\n");
-    return CONNECT_FAIL;
+    // An answer other than 200 or 409: the caster refuses these settings
+    // (unknown mountpoint, bad credentials), as opposed to a network failure.
+    return len ? CONNECT_REFUSED : CONNECT_FAIL;
 }
 
 static void connect_with_retry(void) {
@@ -174,11 +242,27 @@ static void connect_with_retry(void) {
         connect_result_t r = connect_caster();
         if (r == CONNECT_OK) {
             failures = 0;
+            refusals = 0;
+            last_good = params;
+            have_last_good = true;
             app_status.ntrip_connects++;
             app_status.ntrip_connected = true;
             return;
         }
         failures++;
+        // New settings the caster keeps refusing (account not created yet,
+        // typo): back to the ones that worked, so a server-side mistake
+        // doesn't take the station off the air. Core 0 hands the new ones
+        // over again at the next config refresh.
+        if (r == CONNECT_REFUSED && have_last_good && !same_params(&params, &last_good) &&
+            ++refusals >= REVERT_AFTER) {
+            printf("✗ Caster refused the new NTRIP settings %d times, back to the previous ones\n", REVERT_AFTER);
+            params = last_good;
+            refusals = 0;
+            on_fallback = true;
+            reverted_flag = true;
+            continue;
+        }
         if (r == CONNECT_RETRY_409) {
             printf("Mountpoint busy — waiting %ds for caster to release... (attempt %lu)\n",
                    RETRY_DELAY_409_MS / 1000, (unsigned long)attempt);
@@ -207,9 +291,10 @@ static void stream(void) {
 
     // Whatever piled up while disconnected is stale.
     um980_data_flush();
+    absolute_time_t switch_by = nil_time;
 
-    while (!halted()) {
-        wdt_core1_heartbeat();
+    while (!stop_requested && !pause_requested) {
+        tick();
 
         if (expired(next_summary)) {
             printf("NTRIP: %lu bytes sent in last 5min\n", (unsigned long)bytes_window);
@@ -242,6 +327,15 @@ static void stream(void) {
             printf("⚠ RTCM ring overrun, data dropped\n");
             app_status.rtcm_overruns = overruns;
         }
+        // New settings: hang up between two RTCM frames, so the caster
+        // doesn't get a truncated one.
+        if (settings_pending()) {
+            if (is_nil_time(switch_by)) switch_by = make_timeout_time_ms(SWITCH_WAIT_MS);
+            if (parser.have == 0 || expired(switch_by)) {
+                log_stream_end("new NTRIP settings", session_bytes);
+                return;
+            }
+        }
         if (!avail || !space) {
             sleep_ms(10);
             continue;
@@ -265,6 +359,14 @@ static void stream(void) {
         prev_free = getSn_TX_FSR(SOCK_NTRIP);
         um980_data_consume((size_t)sent);
         rtcm_parser_feed(&parser, chunk, (size_t)sent);
+        if (parser.arp_count != arp_published) {
+            arp_published = parser.arp_count;
+            arp_seq++;
+            __dmb();
+            for (int i = 0; i < 3; i++) arp_pub[i] = parser.arp_ecef[i];
+            __dmb();
+            arp_seq++;
+        }
         app_status.rtcm_frames = parser.frames;
         app_status.rtcm_crc_errors = parser.crc_errors;
         app_status.ntrip_bytes_total += (uint32_t)sent;
@@ -285,13 +387,18 @@ static void core1_main(void) {
                 printf("NTRIP paused\n");
                 paused_ack = true;
             }
-            wdt_core1_heartbeat();
-            sleep_ms(100);
+            idle_ms(100);
             continue;
         }
         if (paused_ack) {
             paused_ack = false;
             printf("NTRIP resumed\n");
+        }
+        take_params();
+        if (!params.server[0]) {
+            if (getSn_SR(SOCK_NTRIP) != SOCK_CLOSED) close_socket();
+            idle_ms(100);
+            continue;
         }
         connect_with_retry();
         if (halted()) continue;
@@ -300,14 +407,13 @@ static void core1_main(void) {
     }
     close_socket();
     printf("Disconnected from NTRIP caster\n");
-    for (;;) {
-        wdt_core1_heartbeat();
-        sleep_ms(500);
-    }
+    for (;;) idle_ms(500);
 }
 
 void ntrip_start(const ntrip_params_t *p) {
+    critical_section_init(&handoff);
     params = *p;
+    requested = *p;
     started = true;
     multicore_launch_core1(core1_main);
     // Flash writes from core 0 are only safe once core 1 can be locked out.
@@ -317,6 +423,39 @@ void ntrip_start(const ntrip_params_t *p) {
 }
 
 bool ntrip_started(void) { return started; }
+
+bool ntrip_active(void) { return started && requested.server[0]; }
+
+void ntrip_update(const ntrip_params_t *p) {
+    if (!started) {
+        if (p->server[0]) ntrip_start(p);
+        return;
+    }
+    if (same_params(p, &requested) && !on_fallback) return;
+    requested = *p;
+    critical_section_enter_blocking(&handoff);
+    next_params = *p;
+    next_seq++;
+    critical_section_exit(&handoff);
+}
+
+bool ntrip_on_fallback(void) { return on_fallback; }
+
+uint32_t ntrip_last_arp(int64_t ecef[3]) {
+    for (;;) {
+        uint32_t s1 = arp_seq;
+        __dmb();
+        for (int i = 0; i < 3; i++) ecef[i] = arp_pub[i];
+        __dmb();
+        if (!(s1 & 1) && s1 == arp_seq) return s1 / 2;
+    }
+}
+
+bool ntrip_take_reverted(void) {
+    bool r = reverted_flag;
+    reverted_flag = false;
+    return r;
+}
 
 uint32_t ntrip_failures(void) { return failures; }
 

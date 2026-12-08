@@ -12,12 +12,16 @@
 #include "net.h"
 #include "gnss_io.h"
 #include "gnss_watchdog.h"
+#include "json_util.h"
 #include "ntp_server.h"
 #include "ota.h"
 #include "um980.h"
 #include "um980_fw.h"
 #include "utc.h"
+#include "pico/mutex.h"
 #include "pico/time.h"
+#include "sec_log.h"
+#include "sigcheck.h"
 #include "socket.h"
 #include "stack_mon.h"
 #include "wiz.h"
@@ -26,15 +30,21 @@
 #define HTTP_PORT 80
 #define REQUEST_TIMEOUT_MS 2000
 #define SEND_TIMEOUT_MS 3000
+#define CHECK_MIN_INTERVAL_S 60  // update checks via POST /ota/check
+// Sent with every response: no MIME sniffing, no framing (clickjacking of
+// the update button), no Referer leaking the station's address.
+#define SECURITY_HEADERS "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n"
 
 static char page[8192];
 static size_t page_len;
-// Two listening sockets on port 80, so a second browser isn't refused while
-// the first is served. Each has its own connection state.
-static const uint8_t server_socks[] = {SOCK_HTTPD, SOCK_HTTPD2};
+// Three listening sockets on port 80: one is still listening while another
+// serves a request and a third is closing (closing takes until the next
+// poll, which a TLS handshake can delay). Each has its own connection state.
+static const uint8_t server_socks[] = {SOCK_HTTPD, SOCK_HTTPD2, SOCK_HTTPD3};
 #define NSERVERS (sizeof(server_socks) / sizeof(server_socks[0]))
 static absolute_time_t conn_deadline[NSERVERS];
 static bool conn_active[NSERVERS];
+static uint16_t conn_port[NSERVERS];  // client port of the connection conn_active is about
 static absolute_time_t closing_since[NSERVERS];
 static uint8_t cur_sn;  // socket being served
 
@@ -174,6 +184,15 @@ static void build_html(void) {
     led_indicator("LED2 - GNSS / Antenna", s->led2, true);
     out("\n    </div>\n    <table>");
 
+    if (config.station_name[0]) html_escape_row("Station", config.station_name);
+    if (config.claim_code[0]) {
+        html_escape_row("Not claimed yet: claim code", config.claim_code);
+        if (str_starts_with(config.claim_url, "https://") || str_starts_with(config.claim_url, "http://")) {
+            char url[CFG_URL * 2];
+            html_escape(config.claim_url, url, sizeof(url));
+            out("<tr><td>Claim this station</td><td><b><a href=\"%s\">%s</a></b></td></tr>", url, url);
+        }
+    }
     row("Hardware ID", hardware_id());
     row("NTRIP", s->ntrip_connected ? "Connected" : "Disconnected");
     html_escape_row("Mountpoint", config.ntrip_mountpoint);
@@ -201,13 +220,24 @@ static void build_html(void) {
     row("PPS", tmp);
     row("RTK_STAT", gnss_rtk_stat() ? "1 (RTK fixed)" : "0");
     char fw[272];
-    snprintf(fw, sizeof(fw), "%s %s", s->um980_model, s->um980_firmware);
+    snprintf(fw, sizeof(fw), "%.23s %.47s", s->um980_model, s->um980_firmware);
     html_escape_row("UM980", fw);
     snprintf(tmp, sizeof(tmp), "%s, %lu/3 resets", gnss_watchdog_state(), (unsigned long)gnss_watchdog_resets());
     html_escape_row("GNSS watchdog", tmp);
     html_escape_row("UM980 FW update", gnss_fw_state());
     row("Network", net_mode());
     row("Config", config_source());
+    if (s->move[0]) html_escape_row("Moved?", s->move);
+    if (s->arp_valid) {
+        char arp[96];
+        snprintf(arp, sizeof(arp), "%.8f, %.8f, %.3f m (%.47s)", s->arp_lat, s->arp_lon, s->arp_h, s->arp_check);
+        html_escape_row("Broadcast position", arp);
+    }
+    if (s->config_change[0]) {
+        char chg[160];
+        snprintf(chg, sizeof(chg), "%.79s (%.31s)", s->config_change, s->config_change_at);
+        html_escape_row("Last live change", chg);
+    }
     if (config.ntp_server) snprintf(tmp, sizeof(tmp), "on, %lu requests", (unsigned long)ntp_server_requests());
     else snprintf(tmp, sizeof(tmp), "off");
     row("NTP server", tmp);
@@ -274,6 +304,9 @@ static void build_json_extra(void) {
     json_str("base_mode", config.base_mode, true);
     out("\"base_lat\":%.9f,\"base_lon\":%.9f,\"base_alt\":%.3f,", config.base_lat, config.base_lon, config.base_alt);
     json_str("mountpoint", config.ntrip_mountpoint, true);
+    json_str("station_name", config.station_name, true);
+    json_str("claim_code", config.claim_code, true);
+    json_str("claim_url", config.claim_url, true);
     json_str("ntrip_server", config.ntrip_server, true);
     json_str("ota", s->ota_state, true);
     out("\"ota_enabled\":%s,", config.firmware_url[0] ? "true" : "false");
@@ -306,6 +339,28 @@ static void build_json_extra(void) {
         out("%s[%u,%u,%u,%u,%u]", i ? "," : "", si->sys, si->prn, si->az, si->el, si->cn0);
     }
     out("],");
+}
+
+// "security": signing mode, key ids, event counters and the recent events
+// ([utc or null, uptime s, type, detail, repeats], newest first).
+static void build_json_security(void) {
+    out("\"security\":{");
+    json_str("signing", sig_mode(), true);
+    json_str("keys", sig_key_ids(), true);
+    json_str("config_keys", sig_config_key_ids(), true);
+    out("\"counts\":{");
+    for (unsigned t = 0; t < SEC_NTYPES; t++)
+        out("%s\"%s\":%lu", t ? "," : "", sec_type_name((sec_type_t)t), (unsigned long)sec_count((sec_type_t)t));
+    out("},\"events\":[");
+    const sec_event_t *e;
+    for (unsigned i = 0; (e = sec_get(i)) != NULL; i++) {
+        char detail[2 * sizeof(e->detail) + 3];
+        json_append_string(detail, 0, sizeof(detail), e->detail);
+        if (e->utc[0]) out("%s[\"%s\",", i ? "," : "", e->utc);
+        else out("%s[null,", i ? "," : "");
+        out("%lu,\"%s\",%s,%lu]", (unsigned long)e->uptime_s, sec_type_name(e->type), detail, (unsigned long)e->repeat);
+    }
+    out("]},");
 }
 
 static void build_json(void) {
@@ -341,7 +396,15 @@ static void build_json(void) {
     out("\"cpu\":[%u.%u,%u.%u],\"cpu_peak\":[%u.%u,%u.%u],", cpu_load_permille(0) / 10, cpu_load_permille(0) % 10,
         cpu_load_permille(1) / 10, cpu_load_permille(1) % 10, cpu_load_peak_permille(0) / 10,
         cpu_load_peak_permille(0) % 10, cpu_load_peak_permille(1) / 10, cpu_load_peak_permille(1) % 10);
-    out("\"stack_free\":%lu,\"config_source\":\"%s\",", (unsigned long)stack_free_min(), config_source());
+    out("\"stack_free\":%lu,", (unsigned long)stack_free_min());
+    json_str("config_source", config_source(), true);
+    json_str("config_change", app_status.config_change, true);
+    json_str("config_change_at", app_status.config_change_at, true);
+    json_str("move", app_status.move, true);
+    if (app_status.arp_valid)
+        out("\"arp\":{\"lat\":%.9f,\"lon\":%.9f,\"h\":%.4f,\"check\":\"%s\"},", app_status.arp_lat,
+            app_status.arp_lon, app_status.arp_h, app_status.arp_check);
+    build_json_security();
     out("\"net_mode\":\"%s\",\"ntp_server\":%s,\"ntp_requests\":%lu,\"ntp_dropped\":%lu,\"sockets\":\"", net_mode(),
         config.ntp_server ? "true" : "false", (unsigned long)ntp_server_requests(), (unsigned long)ntp_server_dropped());
     for (uint8_t sn = 0; sn < 8; sn++) out("%s%02x", sn ? " " : "", getSn_SR(sn));
@@ -367,12 +430,18 @@ static void send_all(const char *data, size_t len) {
     }
 }
 
-static void respond(const char *status, const char *type, const char *body, size_t len) {
-    char hdr[160];
-    int n = snprintf(hdr, sizeof(hdr), "HTTP/1.0 %s\r\nContent-Type: %s\r\nContent-Length: %u\r\nConnection: close\r\n\r\n",
-                     status, type, (unsigned)len);
+// extra: more header lines ("Name: value\r\n"), or "".
+static void respond_ex(const char *status, const char *type, const char *extra, const char *body, size_t len) {
+    char hdr[320];
+    int n = snprintf(hdr, sizeof(hdr),
+                     "HTTP/1.0 %s\r\nContent-Type: %s\r\nContent-Length: %u\r\n" SECURITY_HEADERS "%sConnection: close\r\n\r\n",
+                     status, type, (unsigned)len, extra);
     send_all(hdr, (size_t)n);
     if (len) send_all(body, len);
+}
+
+static void respond(const char *status, const char *type, const char *body, size_t len) {
+    respond_ex(status, type, "", body, len);
 }
 
 // Dashboard page, generated from web/index.html by tools/build_web.py.
@@ -381,7 +450,7 @@ extern const size_t web_index_gz_len;
 extern const char web_index_etag[];
 
 static void send_dashboard(const char *headers) {
-    char hdr[256];
+    char hdr[384];
     int n;
     // If-None-Match carrying our ETag: the browser's copy is current.
     char inm[64] = "";
@@ -394,10 +463,78 @@ static void send_dashboard(const char *headers) {
     }
     n = snprintf(hdr, sizeof(hdr),
                  "HTTP/1.0 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Encoding: gzip\r\n"
-                 "Content-Length: %u\r\nCache-Control: no-cache\r\nETag: %s\r\nConnection: close\r\n\r\n",
+                 "Content-Length: %u\r\nCache-Control: no-cache\r\nETag: %s\r\n" SECURITY_HEADERS "Connection: close\r\n\r\n",
                  (unsigned)web_index_gz_len, web_index_etag);
     send_all(hdr, (size_t)n);
     send_all((const char *)web_index_gz, web_index_gz_len);
+}
+
+// Value of the request header `name` (given as "\nname:"); false if absent.
+static bool header_value(const char *headers, const char *name, char *out, size_t size) {
+    const char *h = headers ? str_icase_find(headers, name) : NULL;
+    if (!h) return false;
+    h += strlen(name);
+    h += strspn(h, " \t");
+    str_ncopy(out, size, h, strcspn(h, "\r\n"));
+    return true;
+}
+
+// A browser on the LAN that opens a malicious page could be made to POST to
+// the station. Browsers send Origin (or Sec-Fetch-Site) with such requests:
+// refuse anything not from the station's own pages. Clients sending neither
+// (curl, scripts) are not browsers being abused, and are let through.
+static bool cross_site(const char *headers) {
+    char origin[96], host[64], want[80];
+    if (header_value(headers, "\norigin:", origin, sizeof(origin))) {
+        if (!header_value(headers, "\nhost:", host, sizeof(host))) return true;
+        snprintf(want, sizeof(want), "http://%s", host);
+        return strcasecmp(origin, want) != 0;
+    }
+    char site[24];
+    return header_value(headers, "\nsec-fetch-site:", site, sizeof(site)) && strcasecmp(site, "cross-site") == 0;
+}
+
+// POST /ota/check (the /basic form) or /ota/check?js... (the dashboard's
+// fetch()): the "Check for new firmware" button. Same-origin only, and at
+// most one check per CHECK_MIN_INTERVAL_S.
+static void handle_check(const char *target, const char *headers) {
+    static absolute_time_t last_check;
+    size_t len = strcspn(target, " ");
+    bool js = len > 11 && strncmp(target, "/ota/check?js", 13) == 0;
+    if (!js && !(len == 10 && strncmp(target, "/ota/check", 10) == 0)) {
+        respond("404 Not Found", "text/plain", "", 0);
+        return;
+    }
+    if (cross_site(headers)) {
+        sec_event(SEC_WEB, "cross-site update check refused");
+        const char *msg = "Cross-site request refused\n";
+        respond("403 Forbidden", "text/plain", msg, strlen(msg));
+        return;
+    }
+    int64_t since_s = is_nil_time(last_check) ? CHECK_MIN_INTERVAL_S
+                                               : absolute_time_diff_us(last_check, get_absolute_time()) / 1000000;
+    if (since_s < CHECK_MIN_INTERVAL_S) {
+        char extra[32], body[48];
+        int wait = (int)(CHECK_MIN_INTERVAL_S - since_s);
+        snprintf(extra, sizeof(extra), "Retry-After: %d\r\n", wait);
+        int n = snprintf(body, sizeof(body), "Checked recently, try again in %d s\n", wait);
+        sec_event(SEC_WEB, "update check rate-limited");
+        respond_ex("429 Too Many Requests", "text/plain", extra, body, (size_t)n);
+        return;
+    }
+    last_check = get_absolute_time();
+    printf("[HTTP] OTA check requested\n");
+    // UM980 first (flashed right away if newer), then the RP2350 check,
+    // which ends in a reboot when there is an update (see um980_fw.c).
+    gnss_fw_request_check();
+    if (js) {
+        respond("204 No Content", "text/plain", "", 0);  // dashboard fetch()
+    } else {
+        // /basic form: post/redirect/get, so a refresh doesn't repeat the POST.
+        const char *redirect = "HTTP/1.0 303 See Other\r\nLocation: /basic\r\nContent-Length: 0\r\n" SECURITY_HEADERS
+                               "Connection: close\r\n\r\n";
+        send_all(redirect, strlen(redirect));
+    }
 }
 
 static void handle_request(void) {
@@ -414,22 +551,11 @@ static void handle_request(void) {
     }
     printf("[HTTP] Request: %.80s\n", (char *)req);
 
-    if (!str_starts_with((char *)req, "GET ") && !str_starts_with((char *)req, "POST /ota/check")) {
+    if (str_starts_with((char *)req, "POST ")) {
+        handle_check((char *)req + 5, headers);
+    } else if (!str_starts_with((char *)req, "GET ")) {
         // Garbage or unsupported method: answer cheaply.
         respond("400 Bad Request", "text/plain", "", 0);
-    } else if (str_starts_with((char *)req, "POST /ota/check")) {
-        printf("[HTTP] OTA check requested\n");
-        // UM980 first (flashed right away if newer), then the RP2350 check,
-        // which ends in a reboot when there is an update (see um980_fw.c).
-        gnss_fw_request_check();
-        if (str_starts_with((char *)req, "POST /ota/check?js")) {
-            respond("204 No Content", "text/plain", "", 0);  // dashboard fetch()
-        } else {
-            // /basic form: post/redirect/get, so a refresh doesn't repeat the POST.
-            const char *redirect =
-                "HTTP/1.0 303 See Other\r\nLocation: /basic\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            send_all(redirect, strlen(redirect));
-        }
     } else if (strstr((char *)req, "favicon.ico")) {
         respond("404 Not Found", "text/plain", "", 0);
     } else if (str_starts_with((char *)req, "GET /status.json")) {
@@ -443,22 +569,40 @@ static void handle_request(void) {
     }
 }
 
+// Re-arming runs on both cores: whichever gets the mutex does it, the other
+// skips (core 1 must never wait on core 0 here). Only the closed -> listening
+// transition happens here; everything else on these sockets is core 0's.
+static mutex_t arm_mutex;
+static volatile bool arm_ready;
+
+void http_server_rearm(void) {
+    if (!arm_ready || !mutex_try_enter(&arm_mutex, NULL)) return;
+    for (unsigned i = 0; i < NSERVERS; i++) {
+        uint8_t sn = server_socks[i];
+        uint8_t sr = getSn_SR(sn);
+        if (sr == SOCK_CLOSED && wz_socket(sn, Sn_MR_TCP, HTTP_PORT, SF_IO_NONBLOCK) == sn) {
+            net_tcp_prepare(sn);
+            sr = SOCK_INIT;
+        }
+        if (sr == SOCK_INIT) wz_listen(sn);
+    }
+    mutex_exit(&arm_mutex);
+}
+
 static void poll_one(unsigned i) {
     uint8_t sn = server_socks[i];
     switch (getSn_SR(sn)) {
     case SOCK_CLOSED:
-        conn_active[i] = false;
-        if (wz_socket(sn, Sn_MR_TCP, HTTP_PORT, SF_IO_NONBLOCK) == sn) {
-            net_tcp_prepare(sn);
-            wz_listen(sn);
-        }
-        break;
     case SOCK_INIT:
-        wz_listen(sn);
+    case SOCK_LISTEN:
+        conn_active[i] = false;  // re-armed by http_server_rearm()
         break;
     case SOCK_ESTABLISHED:
-        if (!conn_active[i]) {
+        // Core 1 may have re-armed the socket and taken a new connection
+        // before this poll saw the previous one end: tell them apart by port.
+        if (!conn_active[i] || conn_port[i] != getSn_DPORT(sn)) {
             conn_active[i] = true;
+            conn_port[i] = getSn_DPORT(sn);
             conn_deadline[i] = make_timeout_time_ms(REQUEST_TIMEOUT_MS);
         }
         if (getSn_RX_RSR(sn) > 0) {
@@ -491,5 +635,10 @@ static void poll_one(unsigned i) {
 }
 
 void http_server_poll(void) {
+    if (!arm_ready) {
+        mutex_init(&arm_mutex);
+        arm_ready = true;
+    }
+    http_server_rearm();
     for (unsigned i = 0; i < NSERVERS; i++) poll_one(i);
 }

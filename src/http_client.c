@@ -118,7 +118,19 @@ static long header_content_length(const char *hdr) {
     return p ? strtol(p + 17, NULL, 10) : -1;
 }
 
-bool http_request(const char *method, const char *url, const char *content_type,
+// Value of header name ("\r\nname:") into out, "" if absent or too long.
+static void header_value(const char *hdr, const char *name, char *out, size_t out_size) {
+    out[0] = '\0';
+    const char *p = str_icase_find(hdr, name);
+    if (!p) return;
+    p += strlen(name);
+    while (*p == ' ' || *p == '\t') p++;
+    size_t n = strcspn(p, "\r\n");
+    while (n && (p[n - 1] == ' ' || p[n - 1] == '\t')) n--;
+    if (n < out_size) str_ncopy(out, out_size, p, n);
+}
+
+bool http_request(const char *method, const char *url, const char *headers, const char *content_type,
                   const char *body, size_t body_len, http_body_cb_t on_body, void *ctx,
                   http_result_t *res, uint32_t timeout_ms) {
     url_t u;
@@ -135,15 +147,16 @@ bool http_request(const char *method, const char *url, const char *content_type,
         return false;
     }
 
-    static char req[512];
+    static char req[768];
     int n;
+    if (!headers) headers = "";
     if (body) {
         n = snprintf(req, sizeof(req),
-                     "%s %s HTTP/1.0\r\nHost: %s\r\nContent-Type: %s\r\nContent-Length: %u\r\n\r\n",
-                     method, u.path, u.host, content_type ? content_type : "application/octet-stream",
+                     "%s %s HTTP/1.0\r\nHost: %s\r\n%sContent-Type: %s\r\nContent-Length: %u\r\n\r\n",
+                     method, u.path, u.host, headers, content_type ? content_type : "application/octet-stream",
                      (unsigned)body_len);
     } else {
-        n = snprintf(req, sizeof(req), "%s %s HTTP/1.0\r\nHost: %s\r\n\r\n", method, u.path, u.host);
+        n = snprintf(req, sizeof(req), "%s %s HTTP/1.0\r\nHost: %s\r\n%s\r\n", method, u.path, u.host, headers);
     }
     bool ok = n > 0 && (size_t)n < sizeof(req) && conn_write((uint8_t *)req, (size_t)n, deadline) &&
               (!body || conn_write((const uint8_t *)body, body_len, deadline));
@@ -201,6 +214,8 @@ bool http_request(const char *method, const char *url, const char *content_type,
             const char *sp = strchr(hdr, ' ');
             res->status = sp ? atoi(sp + 1) : 0;
             res->content_length = header_content_length(hdr);
+            header_value(hdr, "\r\netag:", res->etag, sizeof(res->etag));
+            header_value(hdr, "\r\nx-config-etag:", res->config_etag, sizeof(res->config_etag));
             in_body = true;
             data += body_offset;
             len -= body_offset;
@@ -239,11 +254,10 @@ static bool buf_cb(void *ctx, const uint8_t *data, size_t len) {
     return true;
 }
 
-int http_get_to_buffer(const char *url, char *buf, size_t buf_size, int *status, uint32_t timeout_ms) {
+int http_get_to_buffer(const char *url, const char *headers, char *buf, size_t buf_size, http_result_t *res,
+                       uint32_t timeout_ms) {
     buf_ctx_t b = {.buf = buf, .size = buf_size};
-    http_result_t res;
-    bool ok = http_request("GET", url, NULL, NULL, 0, buf_cb, &b, &res, timeout_ms);
-    *status = res.status;
+    bool ok = http_request("GET", url, headers, NULL, NULL, 0, buf_cb, &b, res, timeout_ms);
     if (b.overflow) {
         printf("ERROR: response larger than %u bytes\n", (unsigned)buf_size);
         return -1;
@@ -251,7 +265,8 @@ int http_get_to_buffer(const char *url, char *buf, size_t buf_size, int *status,
     return ok ? (int)b.len : -1;
 }
 
-bool http_post_json(const char *url, const char *json, uint32_t timeout_ms) {
-    http_result_t res;
-    return http_request("POST", url, "application/json", json, strlen(json), NULL, NULL, &res, timeout_ms);
+bool http_post_json(const char *url, const char *headers, const char *json, http_result_t *res, uint32_t timeout_ms) {
+    http_result_t local;
+    return http_request("POST", url, headers, "application/json", json, strlen(json), NULL, NULL, res ? res : &local,
+                        timeout_ms);
 }

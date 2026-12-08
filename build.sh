@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-step build: fetch dependencies (first run only), configure, compile.
-#   ./build.sh            -> build/rtkbase.uf2 (+ build/partitions.uf2)
+#   ./build.sh            -> build/rtkbase.uf2 (+ build/partitions.uf2, SBOM)
 #   JOBS=3 ./build.sh     limit parallel jobs (default: all CPUs)
 # Configure your deployment first: cp provision/device.env.example provision/device.env
 set -euo pipefail
@@ -14,3 +14,4 @@ cmake --build build -j"$JOBS"
 echo
 echo "Firmware:        build/rtkbase.uf2"
 echo "Partition table: build/partitions.uf2 (first install only, see README)"
+echo "SBOM:            build/decipede-$(cat VERSION).cdx.json"

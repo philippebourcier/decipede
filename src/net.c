@@ -17,6 +17,7 @@
 #include "socket.h"
 #include "util.h"
 #include "wiz.h"
+#include "http_server.h"
 #include "wdt.h"
 #include "wizchip_conf.h"
 
@@ -116,9 +117,9 @@ bool net_hw_init(void) {
     // TX/RX buffer KB per socket (16 KB each in total): NTRIP gets a large
     // TX buffer, the HTTP client a large RX buffer for OTA downloads; DHCP,
     // DNS and NTP datagrams fit in 1 KB.
-    //                DHCP DNS NTRIP HTTPD HTTPC NTP HTTPD2 spare
-    uint8_t tx[8] = {1,   1,  8,    2,    1,    1,  2,     0};
-    uint8_t rx[8] = {1,   1,  1,    2,    8,    1,  2,     0};
+    //                DHCP DNS NTRIP HTTPD HTTPC NTP HTTPD2 HTTPD3
+    uint8_t tx[8] = {1,   1,  8,    2,    1,    1,  1,     1};
+    uint8_t rx[8] = {1,   1,  1,    2,    8,    1,  1,     1};
     if (wizchip_init(tx, rx) != 0) {
         printf("✗ W5500 buffer init failed\n");
         return false;
@@ -386,8 +387,12 @@ int net_udp_send_poll(uint8_t sn) {
 // Wait without starving anything: core 0 keeps idle work and the watchdog
 // going, core 1 keeps its heartbeat.
 static void net_wait_step(bool core0) {
-    if (core0) idle_poll();
-    else wdt_core1_heartbeat();
+    if (core0) {
+        idle_poll();
+    } else {
+        wdt_core1_heartbeat();
+        http_server_rearm();  // core 1's share of keeping port 80 listening
+    }
     sleep_ms(2);
 }
 
@@ -414,7 +419,9 @@ static bool dns_lookup(const uint8_t server[4], const char *host, uint8_t ip[4],
                         uint8_t from[4];
                         uint16_t port;
                         int32_t n = wz_recvfrom(SOCK_DNS, msg, sizeof(msg), from, &port);
-                        if (n > 0 && port == 53) ok = dns_parse_reply(id, msg, (size_t)n, ip);
+                        // Only the server asked may answer (with the query's random id).
+                        if (n > 0 && port == 53 && memcmp(from, server, 4) == 0)
+                            ok = dns_parse_reply(id, msg, (size_t)n, ip);
                     } else {
                         net_wait_step(core0);
                     }

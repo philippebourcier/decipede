@@ -18,6 +18,18 @@ void um980_uart_init(void);
 // Detect (with retries), check config and reconfigure if needed.
 // Fills model/firmware. Returns false if the receiver isn't detected.
 bool um980_start(char *model, size_t model_size, char *firmware, size_t fw_size);
+// Apply changed settings (CFG_CHG_BASE, _RTCM, _SBAS from config.h) while
+// the receiver keeps streaming on COM2. Returns false if one wasn't taken.
+bool um980_apply_live(unsigned groups);
+// Known position: config.base_alt is ellipsoidal, MODE BASE gets
+// base_alt - undulation. The main loop corrects the undulation from the
+// height the receiver actually broadcasts (1005).
+void um980_set_undulation(double n);
+// The boot check found the station this far from its known position: it
+// self-surveys until the config gives a new one.
+bool um980_moved(double *distance_m);
+bool um980_undulation_known(void);
+double um980_commanded_alt(void);
 
 bool um980_get_agc(agc_values_t *out);
 agc_state_t um980_agc_state(int value);

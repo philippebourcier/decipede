@@ -15,7 +15,7 @@ enum {
     SOCK_HTTPC = 4,    // config / telemetry / OTA client (core 0)
     SOCK_NTP = 5,      // NTP server, UDP 123
     SOCK_HTTPD2 = 6,   // second status page listener
-    // 7: spare
+    SOCK_HTTPD3 = 7,   // third: one is always listening while the others close
 };
 
 typedef struct {

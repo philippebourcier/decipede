@@ -1,11 +1,13 @@
 #include "um980.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "board.h"
 #include "config.h"
+#include "gnss_logic.h"
 #include "hardware/dma.h"
 #include "hardware/gpio.h"
 #include "hardware/irq.h"
@@ -362,6 +364,150 @@ typedef struct {
     bool rtcm_on_com2[16];
 } um980_state_t;
 
+// The receiver's MODE setting, e.g. "MODE BASE 1 TIME 60 0 0 1".
+static bool read_mode(char *out, size_t size) {
+    out[0] = '\0';
+    if (!send_query("MODE", 5000)) return false;
+    char *cur = resp, *line;
+    while ((line = next_line(&cur))) {
+        if (!str_starts_with(line, "#MODE")) continue;
+        char *semi = strchr(line, ';');
+        if (!semi) continue;
+        char *star = strchr(semi + 1, '*');
+        if (star) *star = '\0';
+        char *m = str_trim(semi + 1);
+        size_t n = strlen(m);
+        while (n && m[n - 1] == ',') m[--n] = '\0';
+        str_copy(out, size, m);
+    }
+    return out[0] != '\0';
+}
+
+// MODE BASE takes the height above the receiver's geoid; config.base_alt is
+// ellipsoidal (as RTCM 1005, PPP and GNSS surveys give it). The difference
+// is the receiver's own geoid undulation at the base, read from BESTNAVA
+// and refined from the broadcast 1005 (um980_set_undulation).
+static double undulation;
+static bool undulation_known;
+
+static bool read_undulation(void) {
+    uint64_t t;
+    const char *r = um980_query_log("BESTNAVA", "#BESTNAVA", 2500, &t);
+    double n;
+    if (!r || !bestnav_undulation(r, &n)) {
+        printf("✗ Geoid undulation unavailable (no position solution yet)\n");
+        return false;
+    }
+    if (!undulation_known || fabs(n - undulation) > 0.01) printf("Geoid undulation: %.4f m\n", n);
+    undulation = n;
+    undulation_known = true;
+    return true;
+}
+
+void um980_set_undulation(double n) {
+    undulation = n;
+    undulation_known = true;
+}
+
+bool um980_undulation_known(void) {
+    return undulation_known;
+}
+
+double um980_commanded_alt(void) {
+    return config.base_alt - undulation;
+}
+
+static bool fixed_configured(void) {
+    return strcmp(config.base_mode, "fixed") == 0 && config.base_lat >= -90 && config.base_lat <= 90 &&
+           config.base_lon >= -180 && config.base_lon <= 180 && config.base_alt >= -30000 && config.base_alt <= 30000;
+}
+
+// Set when the boot check finds the station far from its known position:
+// it self-surveys instead, until the config gives a new position.
+static bool moved;
+static double moved_m;
+
+static bool want_fixed(void) {
+    return fixed_configured() && !moved;
+}
+
+bool um980_moved(double *distance_m) {
+    if (moved && distance_m) *distance_m = moved_m;
+    return moved;
+}
+
+#define MOVED_THRESHOLD_M 20.0  // well beyond a single-point fix's error
+#define BOOT_CHECK_MS     90000
+
+// Was the station moved while it was off? A known position is only kept if
+// a fresh position fix of the receiver, as a rover, agrees with it. In base
+// mode the receiver reports the known position itself, so this needs a
+// moment as a rover; only done at boot (moving a station means unplugging
+// it), before the stream starts.
+static void boot_position_check(void) {
+    if (!fixed_configured()) return;
+    printf("\n=== Checking the station is still at its known position ===\n");
+    send_command("MODE ROVER", 2000);
+    absolute_time_t deadline = make_timeout_time_ms(BOOT_CHECK_MS);
+    while (!time_reached(deadline)) {
+        idle_sleep_ms(2000);
+        uint64_t t;
+        const char *r = um980_query_log("BESTNAVA", "#BESTNAVA", 2500, &t);
+        bestnav_t b;
+        if (!r || !bestnav_parse(r, &b) || strcmp(b.type, "FIXEDPOS") == 0) continue;
+        double d = horizontal_distance_m(b.lat, b.lon, config.base_lat, config.base_lon);
+        undulation = b.undulation;
+        undulation_known = true;
+        if (d > MOVED_THRESHOLD_M) {
+            moved = true;
+            moved_m = d;
+            printf("✗ The station is %.0f m from its known position: moved? Self-survey until a new position "
+                   "is configured\n", d);
+        } else {
+            printf("✓ Position fix (%s) %.1f m from the known position\n", b.type, d);
+        }
+        return;
+    }
+    printf("⚠ No position fix within %d s: known position not checked\n", BOOT_CHECK_MS / 1000);
+}
+
+// Without the undulation, a known position is checked horizontally only
+// (the broadcast 1005 check catches a wrong height).
+static bool mode_is_wanted(const char *mode) {
+    return um980_mode_matches(mode, want_fixed(), config.base_lat, config.base_lon,
+                              undulation_known ? um980_commanded_alt() : NAN, config.base_duration);
+}
+
+// False if a known position can't be set yet (undulation unknown).
+static bool base_mode_cmd(char *cmd, size_t size) {
+    if (strcmp(config.base_mode, "fixed") == 0 && !want_fixed())
+        printf("✗ Fixed base coordinates out of range, falling back to self-survey\n");
+    if (!want_fixed()) {
+        snprintf(cmd, size, "MODE BASE 1 TIME %d %g", config.base_duration, config.base_pdop);
+        return true;
+    }
+    if (!undulation_known && !read_undulation()) return false;
+    snprintf(cmd, size, "MODE BASE %.9f %.9f %.4f", config.base_lat, config.base_lon, um980_commanded_alt());
+    return true;
+}
+
+static void configure_rtcm(void) {
+    char cmd[64];
+    printf("\n=== Configuring RTCM on COM2 ===\n");
+    for (size_t i = 0; i < rtcm_message_count; i++) {
+        int interval = rtcm_messages[i].interval_s ? rtcm_messages[i].interval_s : config.rtcm_interval;
+        if (interval < 1) interval = 1;
+        snprintf(cmd, sizeof(cmd), "%s COM2 %d", rtcm_messages[i].name, interval);
+        printf("  %s @ %ds\n", rtcm_messages[i].name, interval);
+        send_command(cmd, 2000);
+        idle_sleep_ms(200);
+    }
+}
+
+static bool ok_reply(const char *r) {
+    return r && strstr(r, "OK");
+}
+
 static void get_current_config(um980_state_t *st) {
     printf("\n=== Reading Current Configuration ===\n");
     memset(st, 0, sizeof(*st));
@@ -405,21 +551,8 @@ static void get_current_config(um980_state_t *st) {
         }
     }
 
-    if (send_query("MODE", 5000)) {
-        cur = resp;
-        while ((line = next_line(&cur))) {
-            if (!str_starts_with(line, "#MODE")) continue;
-            char *semi = strchr(line, ';');
-            if (!semi) continue;
-            char *star = strchr(semi + 1, '*');
-            if (star) *star = '\0';
-            char *m = str_trim(semi + 1);
-            size_t n = strlen(m);
-            while (n && m[n - 1] == ',') m[--n] = '\0';
-            str_copy(st->mode, sizeof(st->mode), m);
-            printf("✓ Mode: %s\n", st->mode);
-        }
-    }
+    if (read_mode(st->mode, sizeof(st->mode))) printf("✓ Mode: %s\n", st->mode);
+    if (want_fixed()) read_undulation();
 
     if (send_query("UNILOGLIST", 5000)) {
         printf("\n=== Active RTCM Messages ===\n");
@@ -456,8 +589,10 @@ static bool config_needs_update(const um980_state_t *st) {
         printf("✗ PPS disabled (should be enabled)\n");
         needs = true;
     }
-    if (st->mode[0] && !str_icase_find(st->mode, "BASE")) {
-        printf("✗ Not in base mode: %s\n", st->mode);
+    // The UM980 keeps its mode (SAVECONFIG): a new position or a switch
+    // between self-survey and known position must be noticed here too.
+    if (st->mode[0] && !mode_is_wanted(st->mode)) {
+        printf("✗ Base mode: %s (want %s)\n", st->mode, want_fixed() ? "known position" : "self-survey");
         needs = true;
     }
     bool missing_any = false;
@@ -503,30 +638,17 @@ static void configure(const um980_state_t *st) {
     send_command(config.sbas_enabled ? "CONFIG SBAS ENABLE AUTO" : "CONFIG SBAS DISABLE", 2000);
     idle_sleep_ms(500);
 
-    if (strcmp(config.base_mode, "fixed") == 0) {
-        if (config.base_lat < -90 || config.base_lat > 90 || config.base_lon < -180 || config.base_lon > 180 ||
-            config.base_alt < -30000 || config.base_alt > 30000) {
-            printf("✗ Fixed base coordinates out of range, falling back to self-survey\n");
-            snprintf(cmd, sizeof(cmd), "MODE BASE 1 TIME %d %g", config.base_duration, config.base_pdop);
-        } else {
-            snprintf(cmd, sizeof(cmd), "MODE BASE %.9f %.9f %.4f", config.base_lat, config.base_lon, config.base_alt);
-        }
-    } else {
-        snprintf(cmd, sizeof(cmd), "MODE BASE 1 TIME %d %g", config.base_duration, config.base_pdop);
-    }
-    printf("Setting base mode: %s\n", cmd);
-    send_command(cmd, 2000);
-    idle_sleep_ms(500);
-
-    printf("\n=== Configuring RTCM on COM2 ===\n");
-    for (size_t i = 0; i < rtcm_message_count; i++) {
-        int interval = rtcm_messages[i].interval_s ? rtcm_messages[i].interval_s : config.rtcm_interval;
-        if (interval < 1) interval = 1;
-        snprintf(cmd, sizeof(cmd), "%s COM2 %d", rtcm_messages[i].name, interval);
-        printf("  %s @ %ds\n", rtcm_messages[i].name, interval);
+    if (base_mode_cmd(cmd, sizeof(cmd))) {
+        printf("Setting base mode: %s\n", cmd);
         send_command(cmd, 2000);
-        idle_sleep_ms(200);
+        idle_sleep_ms(500);
+    } else {
+        // No solution yet to convert the height: keep the receiver's mode,
+        // the main loop applies the position once it can.
+        printf("Base position deferred until the receiver has a solution\n");
     }
+
+    configure_rtcm();
 
     printf("\n=== Saving Configuration ===\n");
     const char *r = send_command("SAVECONFIG", 3000);
@@ -537,6 +659,38 @@ static void configure(const um980_state_t *st) {
     printf("\n==================================================\n");
     printf("CONFIGURATION COMPLETE\n");
     printf("==================================================\n");
+}
+
+bool um980_apply_live(unsigned groups) {
+    char cmd[128];
+    bool ok = true;
+    printf("\n=== UM980: applying new settings live ===\n");
+    if (groups & CFG_CHG_SBAS) {
+        ok &= ok_reply(send_command(config.sbas_enabled ? "CONFIG SBAS ENABLE AUTO" : "CONFIG SBAS DISABLE", 2000));
+        idle_sleep_ms(200);
+    }
+    if (groups & CFG_CHG_BASE) {
+        moved = false;  // a new position from the server supersedes the boot check
+        // COM2 keeps streaming: the next 1005/1006 carries the new
+        // reference point (or none until a new self-survey ends).
+        if (!base_mode_cmd(cmd, sizeof(cmd))) return false;
+        printf("Setting base mode: %s\n", cmd);
+        ok &= ok_reply(send_command(cmd, 2000));
+        idle_sleep_ms(500);
+        char mode[64];
+        if (read_mode(mode, sizeof(mode))) {
+            printf("Mode now: %s\n", mode);
+            if (!mode_is_wanted(mode)) {
+                printf("✗ The receiver didn't take the new base mode\n");
+                ok = false;
+            }
+        }
+    }
+    if (groups & CFG_CHG_RTCM) configure_rtcm();
+    const char *r = send_command("SAVECONFIG", 3000);
+    ok &= ok_reply(r);
+    printf(ok ? "✓ UM980 settings applied\n" : "✗ UM980 settings not all applied\n");
+    return ok;
 }
 
 bool um980_start(char *model, size_t model_size, char *firmware, size_t fw_size) {
@@ -554,6 +708,11 @@ bool um980_start(char *model, size_t model_size, char *firmware, size_t fw_size)
         return false;
     }
     printf("✓ UM980 detected: %s, FW: %s\n", model, firmware);
+    static bool checked;
+    if (!checked) {
+        checked = true;
+        boot_position_check();
+    }
 
     printf("\n=== Checking UM980 Configuration ===\n");
     static um980_state_t st;

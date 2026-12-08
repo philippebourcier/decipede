@@ -21,6 +21,7 @@
 #include "pico/flash.h"
 #include "pico/sha256.h"
 #include "pico/time.h"
+#include "sec_log.h"
 #include "util.h"
 
 #define FIRST_CHECK_DELAY_MS 60000u
@@ -108,6 +109,7 @@ void ota_boot_init(void) {
             // We rebooted into `pending` but are running something else: it
             // was rejected by the bootrom or reverted itself.
             printf("⚠ OTA: update to %s failed, rolled back to %s\n", state.pending, FW_VERSION_STRING);
+            sec_event(SEC_ROLLBACK, "update to %.15s rolled back", state.pending);
             if (strcmp(state.failed, state.pending) == 0) state.fail_count++;
             else {
                 str_copy(state.failed, sizeof(state.failed), state.pending);
@@ -185,6 +187,7 @@ static void revert_to_previous(const char *why) {
         return;
     }
     printf("✗ OTA: version %s %s, reverting to the previous image\n", FW_VERSION_STRING, why);
+    sec_event(SEC_ROLLBACK, "%.15s %.28s", FW_VERSION_STRING, why);
     // NTRIP keeps running: if the revert fails we carry on as before, and if
     // it succeeds the reboot drops the caster connection anyway.
     static revert_args_t args;
@@ -339,7 +342,7 @@ static bool download_and_install(const char *version, const char *url, long size
     led_set(LED1, COLOR_PURPLE);
 
     http_result_t res;
-    bool ok = http_request("GET", url, NULL, NULL, 0, on_body, NULL, &res, DOWNLOAD_TIMEOUT_MS);
+    bool ok = http_request("GET", url, NULL, NULL, NULL, 0, on_body, NULL, &res, DOWNLOAD_TIMEOUT_MS);
     sha256_result_t digest;
     if (dl.sha_started) pico_sha256_finish(&dl.sha, &digest);
 
@@ -354,7 +357,10 @@ static bool download_and_install(const char *version, const char *url, long size
     if (ok) {
         char hex[65];
         hex_encode(digest.bytes, sizeof(digest.bytes), hex);
-        if (strcasecmp(hex, sha_hex) != 0) ok = dl_fail("SHA-256 mismatch");
+        if (strcasecmp(hex, sha_hex) != 0) {
+            ok = dl_fail("SHA-256 mismatch");
+            sec_event(SEC_IMAGE, "RP2350 %.15s: SHA-256 mismatch", version);
+        }
     }
     status_restore_leds();
 
@@ -396,6 +402,9 @@ static void check_manifest(bool manual) {
     case FWM_ABSENT:  // no RP2350 release published
         printf("OTA: no rp2350 section in the manifest\n");
         set_state_text("up to date", NULL);
+        return;
+    case FWM_UNSIGNED:
+        set_state_text("invalid signature", NULL);
         return;
     case FWM_DISABLED:
         return;

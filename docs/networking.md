@@ -13,12 +13,22 @@ buffer.
 | 3 | Web server #1 | 2/2 |
 | 4 | HTTP client (config, telemetry, updates) | 1/8 |
 | 5 | NTP server | 1/1 |
-| 6 | Web server #2 | 2/2 |
-| 7 | Spare | 0/0 |
+| 6 | Web server #2 | 1/1 |
+| 7 | Web server #3 | 1/1 |
 
 **Web server:**
-- Two listeners on port 80, so two clients are served at once. The W5500
-  has no listen backlog, so a third simultaneous connection is refused.
+- Three listeners on port 80: three clients are served at once. The W5500
+  has no listen backlog, so a fourth simultaneous connection is refused.
+- A listener that has served its request is put back to listening by core
+  0's poll, and also by core 1 between its NTRIP work (core 1 runs even
+  without caster settings for that). So when core 0 is busy for a moment
+  (a signature check, a flash write), new connections wait until it serves
+  them instead of being refused.
+- TLS handshakes and the ECDSA check of signed files run in slices of
+  about 20-40 ms (mbedTLS restartable ECC, `rtk_mbedtls_config.h`), with
+  core 0's other work in between: the status page answers during HTTPS
+  requests. The longest remaining pause is the SLH-DSA check plus saving a
+  new config to flash, about 180 ms.
 - A listener stuck in a closing state (client gone) is force-closed after
   2 s.
 - The state of all 8 sockets is in `/status.json` (`sockets`).

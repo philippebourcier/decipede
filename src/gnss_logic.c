@@ -1,9 +1,11 @@
 #include "gnss_logic.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 // --- UTC -----------------------------------------------------------------------
 
@@ -112,6 +114,99 @@ long um980_build_number(const char *version) {
     const char *p = version ? strstr(version, "Build") : NULL;
     if (!p || !isdigit((unsigned char)p[5])) return -1;
     return strtol(p + 5, NULL, 10);
+}
+
+// --- UM980 base mode ----------------------------------------------------------------
+
+// A printed decimal number: its value and the step of its last digit.
+static bool decimal_token(const char *tok, double *v, double *step) {
+    char *end;
+    *v = strtod(tok, &end);
+    const char *dot = strchr(tok, '.');
+    if (end == tok || *end || !dot) return false;
+    *step = 1;
+    for (const char *p = dot + 1; isdigit((unsigned char)*p); p++) *step /= 10;
+    return true;
+}
+
+static bool close_to(double printed, double step, double cmd_step, double want) {
+    // Half a step of the coarser of the command and the reply, plus slack
+    // for the receiver's own rounding.
+    if (step < cmd_step) step = cmd_step;
+    double d = printed - want;
+    return (d < 0 ? -d : d) <= step * 0.51 + 1e-12;
+}
+
+bool um980_mode_matches(const char *mode, bool want_fixed, double lat, double lon, double alt, int duration) {
+    char buf[96];
+    snprintf(buf, sizeof(buf), "%s", mode);
+    char *save, *tok = strtok_r(buf, " \t,", &save);
+    if (!tok || strcasecmp(tok, "MODE") != 0) return false;
+    tok = strtok_r(NULL, " \t,", &save);
+    if (!tok || strcasecmp(tok, "BASE") != 0) return false;
+    // Self-survey: "... TIME <duration> ..."; known position: the first
+    // three decimal numbers are latitude, longitude and height.
+    double v[3], step[3];
+    int n = 0;
+    while ((tok = strtok_r(NULL, " \t,", &save))) {
+        if (strcasecmp(tok, "TIME") == 0) {
+            if (want_fixed) return false;
+            tok = strtok_r(NULL, " \t,", &save);
+            return tok && atoi(tok) == duration;
+        }
+        if (n < 3 && decimal_token(tok, &v[n], &step[n])) n++;
+    }
+    return want_fixed && n == 3 && close_to(v[0], step[0], 1e-9, lat) && close_to(v[1], step[1], 1e-9, lon) &&
+           (isnan(alt) || close_to(v[2], step[2], 1e-4, alt));
+}
+
+bool bestnav_parse(const char *buf, bestnav_t *out) {
+    const char *p = strstr(buf, "#BESTNAVA");
+    p = p ? strchr(p, ';') : NULL;
+    if (!p || strncmp(p + 1, "SOL_COMPUTED,", 13) != 0) return false;
+    p += 14;
+    size_t n = strcspn(p, ",");
+    if (!n || n >= sizeof(out->type) || !p[n]) return false;
+    memcpy(out->type, p, n);
+    out->type[n] = '\0';
+    p += n + 1;
+    double *v[4] = {&out->lat, &out->lon, &out->hgt, &out->undulation};
+    for (int i = 0; i < 4; i++) {
+        char *end;
+        *v[i] = strtod(p, &end);
+        if (end == p || *end != ',') return false;
+        p = end + 1;
+    }
+    return out->lat >= -90 && out->lat <= 90 && out->lon >= -180 && out->lon <= 180 && out->undulation >= -150 &&
+           out->undulation <= 150;
+}
+
+bool bestnav_undulation(const char *buf, double *undulation) {
+    bestnav_t b;
+    if (!bestnav_parse(buf, &b)) return false;
+    *undulation = b.undulation;
+    return true;
+}
+
+double horizontal_distance_m(double lat1, double lon1, double lat2, double lon2) {
+    double dn = (lat2 - lat1) * 111320.0;
+    double de = (lon2 - lon1) * 111320.0 * cos((lat1 + lat2) / 2 * M_PI / 180);
+    return sqrt(dn * dn + de * de);
+}
+
+void ecef_to_geodetic(double x, double y, double z, double *lat, double *lon, double *h) {
+    const double a = 6378137.0, f = 1 / 298.257222101, e2 = f * (2 - f);
+    double p = sqrt(x * x + y * y);
+    double phi = atan2(z, p * (1 - e2)), n = a, alt = 0;
+    for (int i = 0; i < 8; i++) {
+        double s = sin(phi);
+        n = a / sqrt(1 - e2 * s * s);
+        alt = p / cos(phi) - n;
+        phi = atan2(z, p * (1 - e2 * n / (n + alt)));
+    }
+    *lat = phi * 180 / M_PI;
+    *lon = atan2(y, x) * 180 / M_PI;
+    *h = alt;
 }
 
 // --- GNSS watchdog ---------------------------------------------------------------
