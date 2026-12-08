@@ -280,7 +280,7 @@ the unsigned source and sign again:
 | `gnss_watchdog` | `true` | Allow the GNSS watchdog to reset the receiver. |
 | `ntp_server` | `false` | Serve stratum-1 NTP on UDP 123. |
 | `station_name` | — | The station's name on the network, shown on the status pages. |
-| `claim_code`, `claim_url` | — | While no one has claimed the station: a code and the page to claim it on, shown on the status pages (the link only if it is `http(s)://`). The station then checks its config every 5 minutes, so the caster settings arrive soon after a claim. `null` removes them. |
+| `claim_code`, `claim_url` | — | While no one has claimed the station: a code and the page to claim it on, shown on the status pages (the link only if it is `http(s)://`). The station then checks its config every 5 minutes, so the caster settings arrive soon after a claim. `null` removes them. The dashboard opened as `http://<station>/#claim` by a page from `claim_url`'s site hands that page the code (`postMessage` to that origin only) and closes. |
 
 **Notes:**
 - Any URL may be `http://` or `https://`: the signatures, not the transport,
@@ -323,6 +323,7 @@ minutes. The object has these fields:
   averages.
 - `rms_max_delta`, `pitch_delta`, `roll_delta`: IMU vibration and tilt.
 - `pps`, `rtk_stat`, `gnss_resets`: GNSS timing and watchdog state.
+- `lan_ip`: the station's address on its local network.
 - `arp`: the reference point the station broadcasts (`lat`, `lon`, `h`
   above the ellipsoid), self-surveyed or known. Absent until the first
   1005/1006.

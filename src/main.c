@@ -163,6 +163,13 @@ static void send_telemetry(opt_float_t temp, opt_float_t hum, opt_float_t l1, op
                         ts[0] == '-' ? "" : "\"", ts[0] == '-' ? "null" : ts, ts[0] == '-' ? "" : "\"",
                         pps_fresh() ? "true" : "false", gnss_rtk_stat(), app_status.um980_firmware,
                         (unsigned long)gnss_watchdog_resets());
+    // The station's address on its LAN: the claim page (same public IP) opens
+    // the dashboard there to read the claim code.
+    net_info_t ni;
+    net_get_info(&ni);
+    if ((size_t)pos < sizeof(body))
+        pos += snprintf(body + pos, sizeof(body) - (size_t)pos, ",\"lan_ip\":\"%u.%u.%u.%u\"", ni.ip[0], ni.ip[1],
+                        ni.ip[2], ni.ip[3]);
     // The reference point broadcast (self-surveyed or known), and signs that
     // the station moved.
     if (app_status.arp_valid && (size_t)pos < sizeof(body))

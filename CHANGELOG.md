@@ -58,7 +58,10 @@ Releases before 1.9.0 are described in the git history.
 - **Station name and claim code:** `station_name`, `claim_code` and
   `claim_url` from `config.json` are shown on the dashboard (with a "Claim
   it" link), `/basic` and `/status.json`. While a claim code is set, the
-  station checks its config every 5 minutes.
+  station checks its config every 5 minutes. Opened as `/#claim` by a page
+  of the claim site, the dashboard hands it the code and closes, so the
+  owner can claim the station without typing it. Telemetry carries the
+  station's LAN address (`lan_ip`).
 - **Faster config pickup:** config requests carry `If-None-Match` (304:
   nothing downloaded or checked), and a telemetry reply's `X-Config-ETag`
   header makes the station fetch a new config at once.

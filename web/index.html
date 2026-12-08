@@ -572,6 +572,20 @@ async function getJSON(url, signal) {
   }
 }
 
+// Opened by the claim portal (#claim): hand it this station's claim code and
+// close. postMessage delivers only to the portal's origin (from claim_url),
+// so no other page that opens this one gets the code.
+let handedOver = false;
+function handOver() {
+  if (handedOver || location.hash !== "#claim" || !window.opener || !S.claim_code) return;
+  let origin;
+  try { origin = new URL(S.claim_url).origin; } catch (e) { return; }
+  if (!/^https?:\/\//.test(origin)) return;
+  handedOver = true;
+  window.opener.postMessage({ type: "decipede-claim", hw: S.hw, code: S.claim_code }, origin);
+  setTimeout(() => window.close(), 300);
+}
+
 let timer = null;
 async function poll() {
   clearTimeout(timer);
@@ -586,6 +600,7 @@ async function poll() {
     S = next;
     fetchedAt = now;
     if (!histKey) { histKey = "crtk:" + S.hw; loadHist(); }
+    handOver();
     record();
     $("banner").style.display = "none";
     render();
