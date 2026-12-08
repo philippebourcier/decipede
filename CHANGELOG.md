@@ -20,9 +20,10 @@ Releases before 1.9.0 are described in the git history.
   can sign each station's `config.json` online with its own key pair, which
   stations refuse for firmware manifests. The update key stays offline.
 - **Device key:** 32 random bytes made on first boot, sent as
-  `X-Device-Key` with config requests and telemetry. A config server can
-  check it before handing out a station's credentials; the hardware ID
-  alone isn't secret. A factory reset makes a new one.
+  `X-Device-Key` with config requests and telemetry, over HTTPS only (not
+  in the plain-HTTP config fallback). A config server can check it before
+  handing out a station's credentials; the hardware ID alone isn't secret.
+  A factory reset makes a new one.
 - **Replay and cross-station protection** for `config.json`: `issued`
   (older files are refused) and `hw` (files for one station only).
 - **Update button:** cross-site requests are refused (403), and checks are

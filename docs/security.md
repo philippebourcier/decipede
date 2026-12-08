@@ -162,7 +162,7 @@ password.
 |---|---|---|
 | Configuration: caster address, mountpoint, **caster login and password**, URLs, network settings, base position | Config partition (flash) | Plain JSON. The password is never shown on the status pages or telemetry, and is masked on the USB console. |
 | Last accepted config time (`issued`) | Config partition | Replay protection. |
-| Device key: 32 random bytes from the RP2350's hardware random generator, made on first boot | Config partition | Sent as `X-Device-Key` with config requests and telemetry, so the config server can tell the station from someone who only knows its hardware ID. Never shown on the status pages, masked on the USB console, can't be set by `config.json`. A factory reset makes a new one. |
+| Device key: 32 random bytes from the RP2350's hardware random generator, made on first boot | Config partition | Sent as `X-Device-Key` with config requests and telemetry, over HTTPS only (never to an `http://` URL or in the HTTP fallback), so the config server can tell the station from someone who only knows its hardware ID. Never shown on the status pages, masked on the USB console, can't be set by `config.json`. A factory reset makes a new one. |
 | Update records (last attempted and failed versions) | Config partition | Kept by a factory reset. |
 | Hardware ID | RP2350 chip | Sent with every config, manifest and telemetry request; shown on the status pages. |
 

@@ -73,8 +73,17 @@ serve an unsigned or tampered file, which is refused, or replay an old
 signed one, which is refused too if it is older than the stored config. The
 fallback is recorded as a security event (`http_fallback`).
 
+**No secrets over HTTP:** the station doesn't send its device key over
+`http://` (neither in the fallback nor to an `http://` config or telemetry
+URL). A config server should then answer with a config that holds nothing
+secret, such as only `firmware_url`: whoever reads a plain-HTTP answer could
+otherwise learn caster credentials or a claim code. Stored settings that the
+answer leaves out are kept.
+
 Only `config.json` falls back. The firmware manifest and the firmware
-downloads never do.
+downloads never do on their own; to rescue stations, the config can point
+`firmware_url` to an `http://` manifest whose images are `http://` too
+(both stay protected by the manifest signature).
 
 ## Resource cost
 

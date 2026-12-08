@@ -190,7 +190,7 @@ static void send_telemetry(opt_float_t temp, opt_float_t hum, opt_float_t l1, op
     body[pos] = '\0';
     http_result_t res;
     // The device key lets the server trust the report (and its reply).
-    if (http_post_json(config.telemetry_url, config_device_key_header(), body, &res, 5000)) {
+    if (http_post_json(config.telemetry_url, config_device_key_header(config.telemetry_url), body, &res, 5000)) {
         printf("✓ Telemetry sent\n");
         // The server names its current config: a new one is fetched at once
         // instead of at the next scheduled check.

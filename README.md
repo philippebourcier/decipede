@@ -186,7 +186,8 @@ see the dashboard.
 - The hardware ID isn't secret. Config requests and telemetry also carry a
   **device key** (`X-Device-Key` header): 32 random bytes the station makes
   on first boot and keeps until a factory reset. A config server can use it
-  to give a station's settings only to that station.
+  to give a station's settings only to that station. It is only sent over
+  HTTPS.
 
 ## Configuration
 

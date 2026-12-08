@@ -78,8 +78,9 @@ bool config_apply_remote(const char *json, int len);
 // Make the device key if the stored config has none. Returns true if it was
 // made (the caller saves the config).
 bool config_ensure_device_key(void);
-// "X-Device-Key: <key>\r\n", for requests to the config server.
-const char *config_device_key_header(void);
+// "X-Device-Key: <key>\r\n", for requests to the config server and
+// telemetry; "" if url isn't https:// (the key never goes in clear text).
+const char *config_device_key_header(const char *url);
 
 // GET <config_url>?b=<hwid>&fw=<version> and merge. Returns true on success,
 // including "unchanged" (HTTP 304 for the ETag of the config in use).

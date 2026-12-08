@@ -356,11 +356,22 @@ bool config_ensure_device_key(void) {
     return true;
 }
 
-const char *config_device_key_header(void) {
+const char *config_device_key_header(const char *url) {
     static char h[96];
-    if (!config.device_key[0]) return "";
+    // Never in clear text: whoever reads it can pass for this station.
+    if (!config.device_key[0] || !str_starts_with(url, "https://")) return "";
     snprintf(h, sizeof(h), "X-Device-Key: %s\r\n", config.device_key);
     return h;
+}
+
+// Headers of a config request to url: the device key (https:// only), and
+// the ETag of the config in use.
+static void request_headers(char *out, size_t size, const char *url) {
+    snprintf(out, size, "%s", config_device_key_header(url));
+    if (etag[0]) {
+        size_t n = strlen(out);
+        snprintf(out + n, size - n, "If-None-Match: %s\r\n", etag);
+    }
 }
 
 bool config_download(void) {
@@ -380,11 +391,7 @@ bool config_download(void) {
     // Unchanged config: the server answers 304, no download and no signature
     // check. Only once a config was applied since boot, so a boot always
     // checks the full file.
-    snprintf(headers, sizeof(headers), "%s", config_device_key_header());
-    if (etag[0]) {
-        size_t n = strlen(headers);
-        snprintf(headers + n, sizeof(headers) - n, "If-None-Match: %s\r\n", etag);
-    }
+    request_headers(headers, sizeof(headers), url);
     hint_pending = false;
 
     // https:// is tried CONFIG_TLS_ATTEMPTS times. If none of them got an HTTP
@@ -410,6 +417,7 @@ bool config_download(void) {
         snprintf(plain, sizeof(plain), "http://%s", url + 8);
         printf("WARNING: config over HTTPS failed %d times, falling back to %s\n", CONFIG_TLS_ATTEMPTS, plain);
         sec_event(SEC_HTTP_FALLBACK, "config over HTTPS failed, trying HTTP");
+        request_headers(headers, sizeof(headers), plain);  // without the device key
         len = http_get_to_buffer(plain, headers, body, sizeof(body) - 1, &res, 10000);
         source = "http (HTTPS failed)";
     }
