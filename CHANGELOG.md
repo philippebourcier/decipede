@@ -91,6 +91,9 @@ Releases before 1.9.0 are described in the git history.
   checks: no refused connection, answers within 180 ms.
 - An idle port-80 listener was closed and reopened every 2 s (it was
   handled as a closing socket), leaving moments with fewer listeners.
+- **Builds weren't reproducible from one day to the next:** the image
+  carried its build date. It no longer does, so the same commit and
+  `device.env` give the same `rtkbase.uf2`.
 
 - A new `base_mode` or base position was never applied to a UM980 that
   already was a base: the receiver keeps its mode across reboots, and only

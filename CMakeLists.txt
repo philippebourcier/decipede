@@ -310,6 +310,8 @@ target_compile_definitions(rtkbase PRIVATE
     FW_VERSION_PATCH=${FW_VERSION_PATCH}
     PICO_CRT0_IMAGE_TYPE_TBYB=1
     PICO_STDIO_USB_CONNECT_WAIT_TIMEOUT_MS=0
+    # No build date in the image: the same commit gives the same UF2.
+    PICO_NO_BI_PROGRAM_BUILD_DATE=1
 )
 target_compile_options(rtkbase PRIVATE -Wall -Wextra -Wno-unused-parameter)
 # CPU load measurement: count the time spent in sleep_ms/sleep_us (src/cpu_load.c).
